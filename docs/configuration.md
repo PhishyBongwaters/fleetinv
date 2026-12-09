@@ -1,0 +1,35 @@
+# Configuration
+
+## Server
+
+| Variable | Default | Description |
+|---|---|---|
+| `FLEETINV_DATA_DIR` | `./data` | Directory for the database, CA, and certificates |
+| `FLEETINV_ADDR` | `127.0.0.1:8443` | Address and port to listen on |
+| `FLEETINV_WEB_DIR` | `../web/dist` | Directory containing the built web UI |
+| `FLEETINV_ADMIN_PASSWORD` | — | Break-glass admin password, required on first run only, minimum 16 characters |
+| `FLEETINV_SERVER_SANS` | `localhost,fleetinv,127.0.0.1` | Comma-separated DNS names and IP addresses for the server certificate |
+
+On 1070-d the server listens on `0.0.0.0:8444` with `FLEETINV_SERVER_SANS=localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122`.
+
+To regenerate the server certificate, delete `server-cert.pem` and `server-key.pem` from the data directory and restart the server.
+
+## Agent
+
+| Option | Default | Description |
+|---|---|---|
+| `--server-url` | — | Server URL, for example `https://1070-d.tail8977ff.ts.net:8444` |
+| `--data-dir` | `/var/lib/fleetinv-agent` | Directory for `ca.pem`, client certificate, and queue |
+| `--enroll <TOKEN>` | — | Enroll the host with a one-time token, then exit |
+
+The agent also reads `server_url` from `<data-dir>/agent.conf`. See `deploy/agent.conf.example`.
+
+## Collected data
+
+- Host: hostname, OS name, version, architecture, agent version, first and last seen
+- Software: name, version, publisher, install date, source
+  - Windows: HKLM uninstall keys, 64-bit and 32-bit views
+  - Linux: dpkg/rpm, plus flatpak/snap where present
+- Patches: installed patches, pending updates, reboot-pending flag. Where patch status cannot be determined, it is reported as `unknown`.
+
+The agent does not collect passwords, keys, tokens, environment variables, connection strings, or file contents.
