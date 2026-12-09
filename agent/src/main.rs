@@ -16,6 +16,10 @@ use queue::Queue;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// CA certificate embedded at build time by agent/build.rs
+// (FLEETINV_CA_PEM). Empty for dev/test builds with no CA baked in.
+include!(concat!(env!("OUT_DIR"), "/embedded_ca.rs"));
+
 #[derive(Parser, Debug)]
 #[command(name = "fleetinv-agent", version, about = "Read-only software/patch inventory agent")]
 struct Args {
@@ -71,8 +75,18 @@ fn key_path(data_dir: &Path) -> PathBuf { data_dir.join("client-key.pem") }
 fn build_client(data_dir: &Path) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
     // Pin the fleetinv CA: the server cert must chain to it.
-    let ca_pem = fs::read(ca_path(data_dir)).context("read ca.pem — run --enroll first")?;
-    let ca = reqwest::Certificate::from_pem(&ca_pem).context("parse ca.pem")?;
+    // The CA is embedded in the binary at build time (FLEETINV_CA_PEM).
+    // A ca.pem file in the data dir is only a fallback for dev/test
+    // builds made without an embedded CA. Either way the agent only
+    // trusts the fleet CA — never an unknown server.
+    let ca_pem: Vec<u8> = if !EMBEDDED_CA_PEM.is_empty() {
+        EMBEDDED_CA_PEM.to_vec()
+    } else if ca_path(data_dir).exists() {
+        fs::read(ca_path(data_dir)).context("read ca.pem")?
+    } else {
+        anyhow::bail!("no CA in this agent binary (rebuild with FLEETINV_CA_PEM=<ca.pem>) and no ca.pem in data dir — run --enroll is impossible without a trusted CA")
+    };
+    let ca = reqwest::Certificate::from_pem(&ca_pem).context("parse CA certificate")?;
     builder = builder.add_root_certificate(ca);
     if cert_path(data_dir).exists() && key_path(data_dir).exists() {
         let cert_pem = fs::read(cert_path(data_dir))?;
@@ -87,11 +101,9 @@ fn build_client(data_dir: &Path) -> Result<reqwest::Client> {
 
 async fn enroll(config: &Config, token: &str) -> Result<()> {
     fs::create_dir_all(&config.data_dir)?;
-    // Enrollment is over TLS with the CA pinned — but before enrollment
-    // there is no ca.pem yet. Bootstrap: the CA cert must be placed in
-    // data_dir/ca.pem by the admin (deploy step) before first enroll.
-    // That is deliberate: the agent never trusts a server cert it has
-    // not been told to trust.
+    // Enrollment is over TLS with the CA pinned — the CA is embedded
+    // in the agent binary (build_client above). There is no ca.pem
+    // copy step: distribution is the binary alone.
     let client = build_client(&config.data_dir)?;
     #[cfg(target_os = "windows")]
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".into());

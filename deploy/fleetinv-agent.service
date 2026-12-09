@@ -4,10 +4,9 @@
 #   systemctl daemon-reload && systemctl enable --now fleetinv-agent.timer
 # Edit --server-url to your server. The agent runs as a dedicated
 # low-privilege user (fleetinv-agent), never root, never admin.
-# First: place the server CA at /var/lib/fleetinv-agent/ca.pem (0600),
-# then enroll once as root (to write the certs), then chown the data
-# dir to fleetinv-agent:
-#   fleetinv-agent --server-url https://<server>:8443 \
+# The fleet CA is embedded in the agent binary — no ca.pem to copy.
+# Enroll once as the fleetinv-agent user (it owns the data dir):
+#   sudo -u fleetinv-agent fleetinv-agent --server-url https://<server>:8443 \
 #     --data-dir /var/lib/fleetinv-agent --enroll <TOKEN>
 [Unit]
 Description=fleetinv agent (read-only inventory, one run)

@@ -2,20 +2,17 @@
 
 Do this once per host.
 
-## 1. Get the agent and the CA certificate
+## 1. Get the agent
 
 On 1070-d:
 
-- Linux agent: `~/fleetinv/target/release/fleetinv-agent`
+- Linux agent: `~/fleetinv/target/x86_64-unknown-linux-musl/release/fleetinv-agent`
 - Windows agent: `~/fleetinv/target/x86_64-pc-windows-gnu/release/fleetinv-agent.exe`
-- CA certificate: `~/fleetinv-data/ca.pem`
 
-Copy the agent binary to the host. Copy `ca.pem` into the agent data directory:
-
-- Linux: `/var/lib/fleetinv-agent/ca.pem`
-- Windows: `C:\ProgramData\fleetinv-agent\ca.pem`
-
-The agent will not trust the server without that `ca.pem`.
+Copy the agent binary to the host. That is the whole distribution:
+the fleet CA is embedded in the binary, so there is no `ca.pem` to
+copy and no second file to lose. If the fleet CA ever changes, the
+agent must be rebuilt — see `deploy/build-embedded-agent.sh`.
 
 ## 2. Create an enrollment token
 

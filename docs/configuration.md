@@ -19,7 +19,7 @@ To regenerate the server certificate, delete `server-cert.pem` and `server-key.p
 | Option | Default | Description |
 |---|---|---|
 | `--server-url` | — | Server URL, for example `https://1070-d.tail8977ff.ts.net:8444` |
-| `--data-dir` | `/var/lib/fleetinv-agent` | Directory for `ca.pem`, client certificate, and queue |
+| `--data-dir` | `/var/lib/fleetinv-agent` | Directory for the client certificate and queue (the CA is embedded in the binary, not a file here) |
 | `--enroll <TOKEN>` | — | Enroll the host with a one-time token, then exit |
 
 The agent also reads `server_url` from `<data-dir>/agent.conf`. See `deploy/agent.conf.example`.

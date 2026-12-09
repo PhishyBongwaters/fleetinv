@@ -47,9 +47,12 @@ server → SQLite → web UI.
 
 ## 4. Components
 
-- **fleetinv-agent (Rust)** — single static binary, Windows Service /
-  Linux systemd service (one-shot, run by a timer / Scheduled Task),
-  runs on schedule and on demand, offline queue.
+- **fleetinv-agent (Rust)** — single static binary (musl target,
+  `cargo build --release --target x86_64-unknown-linux-musl`),
+  Windows Service / Linux systemd service (one-shot, run by a timer /
+  Scheduled Task), runs on schedule and on demand, offline queue.
+  The fleet CA is embedded in the agent binary at build time
+  (§6.4.1), so distribution is the binary alone.
   **CHANGED:** was C++17 in the original spec. Rust was chosen on
   Rob's instruction ("do not feel confined to the previous agent's
   choices") — memory-safe, no runtime on hosts, one toolchain.
@@ -98,11 +101,30 @@ else is rejected.
 ### 6.4 Enrollment
 
 Admin creates a one-time enrollment token in the UI. The agent
-presents it once over TLS (CA pinned — the CA cert must already be
-in the agent data dir, placed there by the admin) to obtain a client
+presents it once over TLS (CA pinned — the CA cert is **embedded in
+the agent binary** at build time, see §6.4.1) to obtain a client
 certificate / per-host credential. The token is single-use, default
 24 h expiry, stored only as a SHA-256 hash, and is never stored in
 the inventory. Client cert: 90 days, CN = hostname, ClientAuth only.
+Distribution is the binary alone — there is no `ca.pem` file to
+copy to the host.
+
+#### 6.4.1 Embedded CA (per-fleet build)
+
+The CA is generated per-server at first run, so there is no generic
+CA to compile in. Each fleet gets its own agent build:
+
+```bash
+FLEETINV_CA_PEM=/path/to/ca.pem cargo build --release -p fleetinv-agent
+```
+
+`agent/build.rs` bakes that PEM into the binary via `include_bytes!`.
+The agent trusts only that CA. A `ca.pem` file in the data dir is
+only a fallback for dev/test builds made without an embedded CA.
+There is no trust-on-first-use: an agent with no embedded CA and
+no `ca.pem` refuses to enroll or report, instead of trusting an
+unknown server. Rebuild the agent (script: `deploy/build-embedded-agent.sh`)
+whenever the fleet CA changes.
 
 ### 6.5 Scheduling
 
@@ -142,6 +164,11 @@ Windows: version/build/edition via registry + OS APIs. Linux:
 - Windows: KB list (`Get-HotFix`) + reboot-pending flag (CBS markers).
 - Linux: pending updates from `apt` / `dnf` / `yum` check-only modes
   where available, otherwise `unknown` — never assume patched.
+  Installed patches are also reported, from read-only logs:
+  `/var/log/dpkg.log` (`status installed` events, latest per package)
+  with `/var/log/apt/history.log` as fallback. Both logs rotate, so
+  the installed list is bounded by log retention. If neither log is
+  readable, installed-patch status is `unknown` — never invented.
 
 ### 7.5 Integrity rules
 

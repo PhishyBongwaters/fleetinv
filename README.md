@@ -23,7 +23,7 @@ fleetinv-agent --server-url https://1070-d.tail8977ff.ts.net:8444 \
   --data-dir /var/lib/fleetinv-agent
 ```
 
-See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows and where to get `ca.pem`.
+See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The fleet CA is embedded in the agent binary — distribution is the binary alone.
 
 ## Features
 

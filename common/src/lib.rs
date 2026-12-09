@@ -205,6 +205,55 @@ pub fn parse_apt_upgradable(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Parse `/var/log/apt/history.log` Install:/Upgrade: entries.
+/// Returns (package, version, date) triples, in log order.
+/// Entry shape: `Install: pkg:amd64 (1.2.3, automatic), other:all (4.5)`.
+/// The log is only as complete as apt history retention; a missing or
+/// unreadable log means "unknown", never invented rows.
+pub fn parse_apt_history(text: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut date = String::new();
+    for line in text.lines() {
+        if let Some(d) = line.strip_prefix("Start-Date:") {
+            date = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            continue;
+        }
+        let rest = line
+            .strip_prefix("Install: ")
+            .or_else(|| line.strip_prefix("Upgrade: "));
+        let Some(rest) = rest else { continue };
+        for entry in rest.split(", ") {
+            let Some((name_arch, ver)) = entry.split_once(" (") else { continue };
+            let version = ver.split([',', ')']).next().unwrap_or("").trim();
+            let pkg = name_arch.split(':').next().unwrap_or("").trim();
+            if pkg.is_empty() || version.is_empty() || date.is_empty() { continue; }
+            out.push((pkg.to_string(), version.to_string(), date.clone()));
+        }
+    }
+    out
+}
+
+/// Parse `/var/log/dpkg.log` "status installed" lines.
+/// Returns (package, version, datetime) triples, latest entry per
+/// package, in package order. Line shape:
+/// `2026-12-09 18:34:32 status installed gcc-mingw-w64:amd64 13.2.0-1`
+pub fn parse_dpkg_log(text: &str) -> Vec<(String, String, String)> {
+    let mut latest: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 || parts[2] != "status" || parts[3] != "installed" { continue; }
+        let pkg = parts[4].split(':').next().unwrap_or("").trim();
+        let version = parts[5].trim();
+        if pkg.is_empty() || version.is_empty() { continue; }
+        let datetime = format!("{} {}", parts[0], parts[1]);
+        latest.insert(pkg.to_string(), (version.to_string(), datetime));
+    }
+    latest
+        .into_iter()
+        .map(|(pkg, (version, datetime))| (pkg, version, datetime))
+        .collect()
+}
+
 /// Secret scan for a serialised report. Fails (returns Err with the key)
 /// if the payload looks like it carries a secret. This is a safety net:
 /// the agent must never collect secrets in the first place.
@@ -287,6 +336,28 @@ mod tests {
     fn parse_apt_upgradable_basic() {
         let v = parse_apt_upgradable("Listing... Done\nopenssl/noble-updates 3.0.13-0ubuntu3.5 amd64 [upgradable from: 3.0.13-0ubuntu3]\n");
         assert_eq!(v, vec![("openssl".to_string(), "3.0.13-0ubuntu3.5".to_string())]);
+    }
+
+    #[test]
+    fn parse_apt_history_basic() {
+        let text = "Start-Date: 2026-12-09  18:34:24\nCommandline: apt-get install -y gcc-mingw-w64\nInstall: gcc-mingw-w64:amd64 (13.2.0-6ubuntu1, automatic), mingw-w64-common:amd64 (11.0.1-3build1, automatic)\nEnd-Date: 2026-12-09  18:34:32\nStart-Date: 2026-12-10  09:00:00\nUpgrade: openssl:amd64 (3.0.13-0ubuntu3.5)\nEnd-Date: 2026-12-10  09:00:05\n";
+        let v = parse_apt_history(text);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], ("gcc-mingw-w64".to_string(), "13.2.0-6ubuntu1".to_string(), "2026-12-09 18:34:24".to_string()));
+        assert_eq!(v[2], ("openssl".to_string(), "3.0.13-0ubuntu3.5".to_string(), "2026-12-10 09:00:00".to_string()));
+        assert!(parse_apt_history("").is_empty());
+        assert!(parse_apt_history("Start-Date: 2026-12-09  18:34:24\nRemove: foo:amd64 (1.0)\n").is_empty());
+    }
+
+    #[test]
+    fn parse_dpkg_log_basic() {
+        let text = "2026-12-09 18:34:32 status installed gcc-mingw-w64:amd64 13.2.0-6ubuntu1\n2026-12-09 18:34:32 status unpacked gcc-mingw-w64:amd64 13.2.0-6ubuntu1\n2026-12-10 09:00:00 status installed gcc-mingw-w64:amd64 13.2.0-6ubuntu2\n2026-12-10 09:00:01 status installed openssl:amd64 3.0.13-0ubuntu3.5\n";
+        let v = parse_dpkg_log(text);
+        assert_eq!(v.len(), 2);
+        // Latest entry per package wins.
+        assert_eq!(v[0], ("gcc-mingw-w64".to_string(), "13.2.0-6ubuntu2".to_string(), "2026-12-10 09:00:00".to_string()));
+        assert_eq!(v[1], ("openssl".to_string(), "3.0.13-0ubuntu3.5".to_string(), "2026-12-10 09:00:01".to_string()));
+        assert!(parse_dpkg_log("").is_empty());
     }
 
     #[test]

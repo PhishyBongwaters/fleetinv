@@ -146,6 +146,46 @@ pub fn collect() -> Report {
         });
     }
 
+    // --- installed patches: real install/upgrade events, read-only logs ---
+    // /var/log/dpkg.log is world-readable and records every "status
+    // installed" event with a timestamp. /var/log/apt/history.log is the
+    // fallback (its directory is root-only on some systems, so a low-priv
+    // agent cannot read it). Both logs rotate, so the list is bounded by
+    // log retention — it is a history of install events, not a complete
+    // inventory of every installed package. Unreadable/missing = unknown.
+    let mut installed: Vec<(String, String, String, &'static str)> = Vec::new();
+    if let Some(text) = read_file("/var/log/dpkg.log") {
+        let rows = parse_dpkg_log(&text);
+        if !rows.is_empty() {
+            installed = rows.into_iter().map(|(p, v, d)| (p, v, d, "dpkg-log")).collect();
+            report.collectors.insert("dpkg-log".into(), format!("ok ({} installed)", installed.len()));
+        }
+    }
+    if installed.is_empty() {
+        if let Some(text) = read_file("/var/log/apt/history.log") {
+            let rows = parse_apt_history(&text);
+            if !rows.is_empty() {
+                // Latest entry per package wins.
+                let mut latest: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
+                for (p, v, d) in rows { latest.insert(p, (v, d)); }
+                installed = latest.into_iter().map(|(p, (v, d))| (p, v, d, "apt-history")).collect();
+                report.collectors.insert("apt-history".into(), format!("ok ({} installed)", installed.len()));
+            }
+        }
+    }
+    if installed.is_empty() {
+        report.collectors.insert("installed-patches".into(), "unknown: no dpkg.log or apt history.log readable".into());
+    } else {
+        for (pkg, ver, date, source) in installed {
+            report.patches.push(PatchItem {
+                id: pkg.clone(), title: Some(format!("{pkg} {ver} installed")),
+                installed: true, installed_on: Some(date),
+                reboot_pending: false, source: source.to_string(),
+                status: Some("installed".into()),
+            });
+        }
+    }
+
     // Reboot pending (Debian/Ubuntu marker file, readable without privilege).
     let reboot_pending = std::path::Path::new("/var/run/reboot-required").exists();
     if reboot_pending {

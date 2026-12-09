@@ -141,7 +141,7 @@ export default function App() {
     {tab === 'tokens' && <>
       <h2>Enrollment tokens</h2>
       <p><input value={tokenLabel} onChange={e => setTokenLabel(e.target.value)} placeholder="Label, e.g. web01" /> <button onClick={createToken}>Create one-time token (24h)</button></p>
-      {newToken && <p><strong>Copy this token now — it is shown once:</strong> <code>{newToken}</code><br />On the host: place <code>ca.pem</code> in the agent data dir, then <code>fleetinv-agent --server-url https://&lt;server&gt;:8443 --enroll {newToken}</code></p>}
+      {newToken && <p><strong>Copy this token now — it is shown once:</strong> <code>{newToken}</code><br />On the host, run the agent binary (the fleet CA is embedded in it, nothing else to copy): <code>fleetinv-agent --server-url https://&lt;server&gt;:8443 --enroll {newToken}</code></p>}
       <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead><tr><th align="left">Label</th><th align="left">Created</th><th align="left">Expires</th><th align="left">Used by</th><th></th></tr></thead>
         <tbody>{tokens.map(t => <tr key={t.id}><td>{t.label}</td><td>{t.created_at}</td><td>{t.expires_at}</td><td>{t.used_by_hostname || (t.used_at ? 'yes' : '—')}</td><td><button onClick={() => revokeToken(t.id)}>Revoke</button></td></tr>)}</tbody>

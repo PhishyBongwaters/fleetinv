@@ -17,6 +17,16 @@ cd web && npm install && npm run build
 
 This produces `target/release/fleetinv-server` and `target/release/fleetinv-agent`, and the web UI in `web/dist`.
 
+Static binaries (musl, no libc dependency):
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+sudo apt install musl-tools   # Debian/Ubuntu, provides x86_64-linux-musl-gcc
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+Verify with `file target/x86_64-unknown-linux-musl/release/fleetinv-agent` — it must say `statically linked`.
+
 ## Run the server
 
 ```bash
@@ -28,6 +38,19 @@ FLEETINV_ADMIN_PASSWORD='<at-least-16-chars>' \
 The admin password is required on first run only, minimum 16 characters. It creates the break-glass `admin` account. There is no password reset in v1.
 
 On first run the server also generates a private internal CA in the data directory (`ca.pem` and `ca-key.pem`) and a server certificate.
+
+## Build the agent (CA embedded)
+
+The agent binary carries the fleet CA, so build it on the server host after the first server run:
+
+```bash
+./deploy/build-embedded-agent.sh ~/fleetinv-data/ca.pem
+```
+
+That builds a static musl binary (`target/x86_64-unknown-linux-musl/release/fleetinv-agent`)
+with the CA baked in. Distribution is the binary alone — no `ca.pem` to copy.
+Rebuild it whenever the fleet CA changes. A dev/test build without
+`FLEETINV_CA_PEM` falls back to reading `<data_dir>/ca.pem` at runtime.
 
 ## Run as a service
 

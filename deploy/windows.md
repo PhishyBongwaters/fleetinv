@@ -7,8 +7,8 @@ in the build VM, so this path was **compile-checked only, not run live**.
 ## Install
 
 1. Copy `fleetinv-agent.exe` to `C:\Program Files\fleetinv\`.
-2. Copy the server CA (`ca.pem`) to `C:\ProgramData\fleetinv-agent\ca.pem`.
-3. Create a low-privilege service account `fleetinv-agent` (not admin).
+   The fleet CA is embedded in the binary — there is no `ca.pem` to copy.
+2. Create a low-privilege service account `fleetinv-agent` (not admin).
    Give it read access to `C:\ProgramData\fleetinv-agent\` only.
    HKLM uninstall keys are world-readable; `Get-HotFix` may fail
    low-priv — on failure the agent reports patch status `unknown`.
