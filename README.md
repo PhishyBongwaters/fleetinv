@@ -68,9 +68,15 @@ Private internal CA, generated on first server run:
 - CA: 10 years, `ca.pem` + `ca-key.pem` in the server data dir (0600).
   **Back up `ca-key.pem` separately, off the server** — losing it
   means re-enrolling every host. Never commit it, never put it in the DB.
-- Server cert: from the same CA, SANs `localhost` / `fleetinv` /
-  `127.0.0.1`, 2 years. Rotate by deleting `server-cert.pem` +
-  `server-key.pem` and restarting.
+- Server cert: from the same CA, 2 years. SANs are configurable
+  via `--server-sans` / `FLEETINV_SERVER_SANS` (comma-separated DNS
+  names or IPs, default `localhost,fleetinv,127.0.0.1`). The SAN list
+  must cover the real hostname/IP clients use — **no hosts-file
+  edits are ever required**; if the client URL is not in the SAN
+  list, hostname verification fails. Rotate by deleting
+  `server-cert.pem` + `server-key.pem` and restarting; an existing
+  server cert is reused as-is, so a changed SAN list only takes
+  effect after that delete + restart.
 - Agents pin the **CA, not the leaf** — leaf rotation does not break them.
 - Client certs: 90 days, CN = enrolled hostname, ClientAuth only.
   Issued only in exchange for a single-use enrollment token.
@@ -92,6 +98,22 @@ inventory. Queued reports are AES-256-GCM files under
 `<data_dir>/queue/`. If the key is lost, queued reports are
 unrecoverable — intentional: the queue holds only inventory data,
 so loss is safe, and a new key is generated on next run.
+
+## Deployment on 1070-d (live, 2026-12-09)
+
+- Port **8444** — 8443 on 1070-d is already taken by the certbot
+  nginx/docker proxy (answers 404). Listen `0.0.0.0:8444`.
+- Systemd **user** service: `~/.config/systemd/user/fleetinv-server.service`
+  (see `deploy/fleetinv-server-user.service`), app `~/fleetinv`,
+  data `~/fleetinv-data`, web `~/fleetinv/web/dist`.
+- Env file `~/fleetinv/server.env` (0600) holds
+  `FLEETINV_ADMIN_PASSWORD` (generated on 1070-d, min 16 chars,
+  first run only) and
+  `FLEETINV_SERVER_SANS=localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122`.
+- **Client URL: `https://1070-d.tail8977ff.ts.net:8444`** — the
+  tailnet name is in the server cert SANs, so clients connect
+  directly with the CA pinned and no hosts-file edits.
+- Back up `~/fleetinv-data/ca-key.pem` separately, off the server.
 
 ## Quickstart (Linux, verified live 2026-12-09 — see `docs/LIVE-VERIFY.md`)
 

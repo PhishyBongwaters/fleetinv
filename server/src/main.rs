@@ -49,6 +49,15 @@ struct Args {
     admin_password: Option<String>,
     #[arg(long, env = "FLEETINV_WEB_DIR", default_value = "../web/dist")]
     web_dir: PathBuf,
+    /// Comma-separated SANs for the server certificate (DNS names or
+    /// IPs). Default: localhost,fleetinv,127.0.0.1. Set this to cover
+    /// the real hostname/IP clients use — e.g. on 1070-d:
+    /// localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122
+    /// No hosts-file edits are needed if the client URL is in this list.
+    /// Only used when server-cert.pem is first generated; to change it
+    /// later, delete server-cert.pem + server-key.pem and restart.
+    #[arg(long, env = "FLEETINV_SERVER_SANS", default_value = "localhost,fleetinv,127.0.0.1")]
+    server_sans: String,
 }
 
 #[derive(Clone)]
@@ -543,7 +552,10 @@ async fn main() -> Result<()> {
     let db = Arc::new(db::open(&args.data_dir.join("fleetinv.db"))?);
     ensure_admin(&db, args.admin_password.clone())?;
     let ca = Arc::new(ca::load_or_create_ca(&args.data_dir)?);
-    let (server_cert_pem, server_key_pem) = ca::load_or_create_server_cert(&ca, &args.data_dir)?;
+    let server_sans = ca::parse_server_sans(&args.server_sans)
+        .context("parse --server-sans / FLEETINV_SERVER_SANS")?;
+    let (server_cert_pem, server_key_pem) =
+        ca::load_or_create_server_cert(&ca, &args.data_dir, &server_sans)?;
 
     let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone() };
 

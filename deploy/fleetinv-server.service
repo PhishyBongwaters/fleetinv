@@ -4,7 +4,9 @@
 # The admin password is set on FIRST run only, via EnvironmentFile.
 # Create /etc/fleetinv/server.env (0600, root only) with:
 #   FLEETINV_ADMIN_PASSWORD=<at-least-16-chars>
+#   FLEETINV_SERVER_SANS=<comma-separated DNS/IPs, optional; default localhost,fleetinv,127.0.0.1>
 # After the admin exists, the password env is ignored.
+# SANs must cover the real hostname/IP clients use — no hosts edits.
 [Unit]
 Description=fleetinv server (read-only software inventory)
 After=network-online.target

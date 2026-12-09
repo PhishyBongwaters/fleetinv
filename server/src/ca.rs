@@ -5,8 +5,11 @@
 //!   `<data_dir>/ca.pem` + `ca-key.pem` (0600, never in repo or DB).
 //!   Back it up separately (see README / deploy/ca-backup.sh).
 //!   CA lifetime 10 years, key usage keyCertSign + CRL sign only.
-//! - Server cert from the same CA, SANs localhost / fleetinv / 127.0.0.1,
-//!   2-year lifetime, rotated by deleting server-cert.pem and restarting.
+//! - Server cert from the same CA, SANs configurable via
+//!   `--server-sans` / `FLEETINV_SERVER_SANS` (default localhost /
+//!   fleetinv / 127.0.0.1), 2-year lifetime, rotated by deleting
+//!   server-cert.pem and restarting. Clients connect via a real
+//!   hostname/IP in the SAN list — no hosts-file edits.
 //! - Client certs: 90 days, CN = enrolled hostname, ClientAuth only,
 //!   issued only in exchange for a single-use enrollment token.
 //! - Agents pin the CA (not the leaf) — leaf rotation does not break them.
@@ -80,21 +83,60 @@ fn issuer(ca: &Ca) -> Result<(Certificate, KeyPair)> {
 }
 
 /// Server cert, 2 years. Regenerated if missing.
-pub fn load_or_create_server_cert(ca: &Ca, dir: &Path) -> Result<(String, String)> {
+///
+/// SANs are configurable, not hard-coded: pass the list from
+/// `--server-sans` / `FLEETINV_SERVER_SANS` (comma-separated).
+/// Default: localhost, fleetinv, 127.0.0.1.
+/// If `server-cert.pem` already exists it is reused as-is — to pick
+/// up a changed SAN list, delete `server-cert.pem` + `server-key.pem`
+/// and restart; a new cert is generated with the current SANs.
+pub fn parse_server_sans(s: &str) -> Result<Vec<SanType>> {
+    let mut out: Vec<SanType> = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = p.parse::<std::net::IpAddr>() {
+            out.push(SanType::IpAddress(ip));
+        } else {
+            out.push(SanType::DnsName(
+                p.parse().context(format!("invalid server SAN: {p}"))?,
+            ));
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("no server SANs given");
+    }
+    Ok(out)
+}
+
+pub fn default_server_sans() -> Vec<SanType> {
+    parse_server_sans("localhost,fleetinv,127.0.0.1").expect("default SANs are valid")
+}
+
+fn san_dns_names(sans: &[SanType]) -> Vec<String> {
+    sans.iter()
+        .filter_map(|s| match s {
+            SanType::DnsName(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn load_or_create_server_cert(
+    ca: &Ca,
+    dir: &Path,
+    sans: &[SanType],
+) -> Result<(String, String)> {
     let cert_path = dir.join("server-cert.pem");
     let key_path = dir.join("server-key.pem");
     if cert_path.exists() && key_path.exists() {
         return Ok((fs::read_to_string(&cert_path)?, fs::read_to_string(&key_path)?));
     }
-    let mut params = CertificateParams::new(vec![
-        "localhost".to_string(), "fleetinv".to_string(),
-    ])?;
+    let mut params = CertificateParams::new(san_dns_names(sans))?;
     params.distinguished_name = dn("fleetinv-server");
-    params.subject_alt_names = vec![
-        SanType::DnsName("localhost".parse().unwrap()),
-        SanType::DnsName("fleetinv".parse().unwrap()),
-        SanType::IpAddress("127.0.0.1".parse().unwrap()),
-    ];
+    params.subject_alt_names = sans.to_vec();
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
     params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(730);
@@ -149,7 +191,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let ca = load_or_create_ca(&dir).unwrap();
         assert!(ca.cert_pem.contains("BEGIN CERTIFICATE"));
-        let (sc, _sk) = load_or_create_server_cert(&ca, &dir).unwrap();
+        let (sc, _sk) =
+            load_or_create_server_cert(&ca, &dir, &default_server_sans()).unwrap();
         assert!(sc.contains("BEGIN CERTIFICATE"));
         let client = issue_client_cert(&ca, "web01").unwrap();
         assert!(client.cert_pem.contains("BEGIN CERTIFICATE"));
@@ -157,6 +200,72 @@ mod tests {
         // Second load reuses the same CA.
         let ca2 = load_or_create_ca(&dir).unwrap();
         assert_eq!(ca.cert_pem, ca2.cert_pem);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_server_sans_dns_and_ip() {
+        let sans = parse_server_sans(
+            "localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122",
+        )
+        .unwrap();
+        assert_eq!(sans.len(), 6);
+        assert_eq!(
+            san_dns_names(&sans),
+            vec![
+                "localhost".to_string(),
+                "fleetinv".to_string(),
+                "1070-d.tail8977ff.ts.net".to_string()
+            ]
+        );
+        assert!(parse_server_sans("").is_err());
+        // Non-ASCII is not a valid IA5 DNS name.
+        assert!(parse_server_sans("bäd.example").is_err());
+    }
+
+    #[test]
+    fn server_cert_carries_configured_sans() {
+        use x509_parser::prelude::*;
+        let dir = std::env::temp_dir()
+            .join(format!("fleetinv-ca-sans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ca = load_or_create_ca(&dir).unwrap();
+        let sans = parse_server_sans(
+            "localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122",
+        )
+        .unwrap();
+        let (sc, _sk) = load_or_create_server_cert(&ca, &dir, &sans).unwrap();
+        let (_, pem) = x509_parser::pem::parse_x509_pem(sc.as_bytes()).unwrap();
+        let (_, x509) = X509Certificate::from_der(&pem.contents).unwrap();
+        let ext = x509
+            .subject_alternative_name()
+            .unwrap()
+            .expect("server cert must have a SAN extension");
+        let names: Vec<String> = ext
+            .value
+            .general_names
+            .iter()
+            .map(|n| match n {
+                GeneralName::DNSName(d) => d.to_string(),
+                GeneralName::IPAddress(b) => {
+                    use std::net::IpAddr;
+                    match b.len() {
+                        4 => IpAddr::from([b[0], b[1], b[2], b[3]]).to_string(),
+                        16 => {
+                            let mut a = [0u8; 16];
+                            a.copy_from_slice(b);
+                            IpAddr::from(a).to_string()
+                        }
+                        _ => format!("{b:?}"),
+                    }
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert!(names.contains(&"1070-d.tail8977ff.ts.net".to_string()), "{names:?}");
+        assert!(names.contains(&"192.168.2.20".to_string()), "{names:?}");
+        assert!(names.contains(&"100.119.58.122".to_string()), "{names:?}");
+        assert!(names.contains(&"localhost".to_string()), "{names:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
