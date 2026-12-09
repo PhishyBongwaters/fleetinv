@@ -123,8 +123,13 @@ The agent trusts only that CA. A `ca.pem` file in the data dir is
 only a fallback for dev/test builds made without an embedded CA.
 There is no trust-on-first-use: an agent with no embedded CA and
 no `ca.pem` refuses to enroll or report, instead of trusting an
-unknown server. Rebuild the agent (script: `deploy/build-embedded-agent.sh`)
-whenever the fleet CA changes.
+unknown server.
+
+CA renewal does not need a rebuild: `--ca-file <path>` (also
+`FLEETINV_CA_FILE` or `ca_file=` in `agent.conf`) supplies an external
+CA certificate that overrides the embedded one, for enroll and report.
+Copy the new `ca.pem` to the host and pass `--ca-file`; no re-enrollment
+is needed.
 
 ### 6.5 Scheduling
 

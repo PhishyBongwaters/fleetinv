@@ -32,6 +32,11 @@ struct Args {
     /// Enroll with a one-time token, then exit (does not send a report)
     #[arg(long)]
     enroll: Option<String>,
+    /// Path to an external fleet CA certificate (PEM). Overrides the
+    /// CA embedded in the binary, so a CA renewal does not need a
+    /// rebuild: drop the new ca.pem on the host and pass --ca-file.
+    #[arg(long, env = "FLEETINV_CA_FILE")]
+    ca_file: Option<PathBuf>,
     /// Collect and send once (default). Kept explicit for service use.
     #[arg(long, default_value_t = true)]
     once: bool,
@@ -41,6 +46,7 @@ struct Args {
 struct Config {
     server_url: String,
     data_dir: PathBuf,
+    ca_file: Option<PathBuf>,
 }
 
 fn load_config(args: &Args) -> Result<Config> {
@@ -48,6 +54,7 @@ fn load_config(args: &Args) -> Result<Config> {
     // CLI / env win over the file. No secrets in this file beyond
     // paths — the enrollment token is CLI-only, never stored.
     let mut server_url = args.server_url.clone();
+    let mut ca_file = args.ca_file.clone();
     let conf_path = args.data_dir.join("agent.conf");
     if let Ok(text) = fs::read_to_string(&conf_path) {
         for line in text.lines() {
@@ -57,6 +64,9 @@ fn load_config(args: &Args) -> Result<Config> {
                 if k.trim() == "server_url" && server_url.is_none() {
                     server_url = Some(v.trim().to_string());
                 }
+                if k.trim() == "ca_file" && ca_file.is_none() {
+                    ca_file = Some(PathBuf::from(v.trim()));
+                }
             }
         }
     }
@@ -65,21 +75,26 @@ fn load_config(args: &Args) -> Result<Config> {
     if !server_url.starts_with("https://") {
         anyhow::bail!("server_url must be https:// — plaintext is not allowed");
     }
-    Ok(Config { server_url, data_dir: args.data_dir.clone() })
+    Ok(Config { server_url, data_dir: args.data_dir.clone(), ca_file })
 }
 
 fn ca_path(data_dir: &Path) -> PathBuf { data_dir.join("ca.pem") }
 fn cert_path(data_dir: &Path) -> PathBuf { data_dir.join("client-cert.pem") }
 fn key_path(data_dir: &Path) -> PathBuf { data_dir.join("client-key.pem") }
 
-fn build_client(data_dir: &Path) -> Result<reqwest::Client> {
+fn build_client(data_dir: &Path, ca_file: Option<&Path>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
     // Pin the fleetinv CA: the server cert must chain to it.
-    // The CA is embedded in the binary at build time (FLEETINV_CA_PEM).
-    // A ca.pem file in the data dir is only a fallback for dev/test
-    // builds made without an embedded CA. Either way the agent only
-    // trusts the fleet CA — never an unknown server.
-    let ca_pem: Vec<u8> = if !EMBEDDED_CA_PEM.is_empty() {
+    // Precedence, highest first:
+    //   1. --ca-file / FLEETINV_CA_FILE / agent.conf ca_file — an
+    //      external CA, for renewal without rebuilding the binary.
+    //   2. The CA embedded in the binary at build time (FLEETINV_CA_PEM).
+    //   3. A ca.pem file in the data dir (dev/test builds with no
+    //      embedded CA). The agent only trusts the fleet CA — never
+    //      an unknown server.
+    let ca_pem: Vec<u8> = if let Some(path) = ca_file {
+        fs::read(path).with_context(|| format!("read CA file {}", path.display()))?
+    } else if !EMBEDDED_CA_PEM.is_empty() {
         EMBEDDED_CA_PEM.to_vec()
     } else if ca_path(data_dir).exists() {
         fs::read(ca_path(data_dir)).context("read ca.pem")?
@@ -104,7 +119,7 @@ async fn enroll(config: &Config, token: &str) -> Result<()> {
     // Enrollment is over TLS with the CA pinned — the CA is embedded
     // in the agent binary (build_client above). There is no ca.pem
     // copy step: distribution is the binary alone.
-    let client = build_client(&config.data_dir)?;
+    let client = build_client(&config.data_dir, config.ca_file.as_deref())?;
     #[cfg(target_os = "windows")]
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown-host".into());
     #[cfg(not(target_os = "windows"))]
@@ -177,7 +192,7 @@ async fn main() -> Result<()> {
     check_no_secrets(&json).map_err(|e| anyhow::anyhow!(e)).context("report failed the no-secrets check — not sending")?;
 
     let queue = Queue::open(&config.data_dir)?;
-    let client = match build_client(&config.data_dir) {
+    let client = match build_client(&config.data_dir, config.ca_file.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("fleetinv-agent: no client cert/CA yet ({e}); queueing report, run --enroll first");

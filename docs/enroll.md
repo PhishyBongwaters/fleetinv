@@ -64,6 +64,10 @@ fleetinv-agent.exe --server-url https://1070-d.tail8977ff.ts.net:8444 `
 
 Open https://1070-d.tail8977ff.ts.net:8444/ and open **Hosts**. The host should be listed with its software and pending patch counts.
 
+## CA renewal (no rebuild)
+
+The agent trusts the CA embedded in its binary. If the fleet CA is renewed, you do not need to rebuild or re-enroll: copy the new `ca.pem` to the host and run the agent with `--ca-file <path to the new ca.pem>`. That external CA overrides the embedded one for that run. Put `ca_file=<path>` in `agent.conf` or set `FLEETINV_CA_FILE` to make it permanent for that host.
+
 ## Run on a schedule
 
 Run the agent daily and on boot:
