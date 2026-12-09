@@ -1,0 +1,600 @@
+//! fleetinv-server — Rust, single binary, SQLite, TLS + mTLS.
+//!
+//! Listens on one HTTPS port (default 8443):
+//! - Web UI + admin API (session auth, break-glass admin)
+//! - POST /api/v1/enroll (one-time token, no client cert yet)
+//! - POST /api/v1/report (client cert REQUIRED — enforced by the
+//!   custom acceptor + handler check, and revocation checked in DB)
+//!
+//! No plaintext listener anywhere. No "disable TLS" option.
+mod ca;
+mod db;
+
+use anyhow::{Context, Result};
+use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
+use axum::{
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use axum_server::{accept::Accept, tls_rustls::{RustlsAcceptor, RustlsConfig}};
+use clap::Parser;
+use db::Db;
+use fleetinv_common::{check_no_secrets, Report};
+use futures_util::future::BoxFuture;
+use rand::RngCore;
+use rusqlite::params;
+use rustls::{pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}, RootCertStore, ServerConfig};
+use rustls::server::WebPkiClientVerifier;
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use tokio_rustls::server::TlsStream;
+use tower::Layer;
+use tower_http::add_extension::{AddExtension, AddExtensionLayer};
+
+#[derive(Parser, Debug)]
+#[command(name = "fleetinv-server", version)]
+struct Args {
+    #[arg(long, env = "FLEETINV_DATA_DIR", default_value = "./data")]
+    data_dir: PathBuf,
+    #[arg(long, env = "FLEETINV_ADDR", default_value = "127.0.0.1:8443")]
+    addr: SocketAddr,
+    /// Break-glass admin password, required on first run only.
+    /// Min 16 chars. Never log it. Set via env, not on the command line
+    /// in shared history if you can avoid it.
+    #[arg(long, env = "FLEETINV_ADMIN_PASSWORD")]
+    admin_password: Option<String>,
+    #[arg(long, env = "FLEETINV_WEB_DIR", default_value = "../web/dist")]
+    web_dir: PathBuf,
+}
+
+#[derive(Clone)]
+struct AppState {
+    db: Arc<Db>,
+    ca: Arc<ca::Ca>,
+    web_dir: PathBuf,
+}
+
+// ---- mTLS peer-cert acceptor -------------------------------------------
+#[derive(Debug, Clone)]
+struct PeerCerts(pub Vec<CertificateDer<'static>>);
+
+#[derive(Debug, Clone)]
+struct PeerCertAcceptor { inner: RustlsAcceptor }
+
+impl PeerCertAcceptor {
+    fn new(inner: RustlsAcceptor) -> Self { Self { inner } }
+}
+
+impl<I, S> Accept<I, S> for PeerCertAcceptor
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = TlsStream<I>;
+    type Service = AddExtension<S, PeerCerts>;
+    type Future = BoxFuture<'static, std::io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let acceptor = self.inner.clone();
+        Box::pin(async move {
+            let (stream, service) = acceptor.accept(stream, service).await?;
+            let (_, conn) = stream.get_ref();
+            let certs: Vec<CertificateDer<'static>> = conn.peer_certificates()
+                .map(|c| c.to_vec()).unwrap_or_default();
+            let service = AddExtensionLayer::new(PeerCerts(certs)).layer(service);
+            Ok((stream, service))
+        })
+    }
+}
+
+fn fingerprint(cert: &CertificateDer) -> String {
+    hex::encode(sha2::Sha256::digest(cert.as_ref()))
+}
+
+fn cert_cn(cert: &CertificateDer) -> Option<String> {
+    use x509_parser::prelude::*;
+    let der: &[u8] = cert.as_ref();
+    let (_, x509) = X509Certificate::from_der(der).ok()?;
+    let cn = x509.subject().iter_common_name().next()?;
+    std::str::from_utf8(cn.as_slice()).ok().map(|v| v.to_string())
+}
+
+// ---- helpers ------------------------------------------------------------
+fn sha256_hex(s: &str) -> String { hex::encode(sha2::Sha256::digest(s.as_bytes())) }
+fn random_token() -> String {
+    let mut b = [0u8; 32];
+    rand::rng().fill_bytes(&mut b);
+    // base64url without padding, via hex for simplicity + URL safety
+    hex::encode(b)
+}
+fn source_ip(headers: &HeaderMap, connect: Option<ConnectInfo<SocketAddr>>) -> String {
+    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        return v.split(',').next().unwrap_or("").trim().to_string();
+    }
+    connect.map(|c| c.0.ip().to_string()).unwrap_or_else(|| "unknown".into())
+}
+fn err(status: StatusCode, msg: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    let token = headers.get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| c.split(';').find_map(|p| {
+            let p = p.trim();
+            p.strip_prefix("fleetinv_session=").map(|s| s.to_string())
+        }));
+    let Some(token) = token else { return Err(err(StatusCode::UNAUTHORIZED, "not logged in")); };
+    let hash = sha256_hex(&token);
+    let row: Option<(String, String)> = {
+        let conn = state.db.0.lock().unwrap();
+        conn.query_row(
+            "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
+            params![hash], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+    };
+    match row {
+        Some((user, exp)) if exp > fleetinv_common::utc_now() => Ok(user),
+        _ => Err(err(StatusCode::UNAUTHORIZED, "session expired or invalid")),
+    }
+}
+
+// ---- public / health ----------------------------------------------------
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "service": "fleetinv-server", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+// ---- enrollment ---------------------------------------------------------
+#[derive(Deserialize)]
+struct EnrollReq { token: String, hostname: Option<String> }
+
+async fn enroll(State(state): State<AppState>, headers: HeaderMap,
+                ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                Json(req): Json<EnrollReq>) -> Response {
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let hash = sha256_hex(&req.token);
+    let row: Option<(i64, String, String)> = {
+        let conn = state.db.0.lock().unwrap();
+        conn.query_row(
+            "SELECT id, expires_at, used_at FROM enrollment_tokens WHERE token_hash = ?1",
+            params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))).ok()
+    };
+    let Some((id, expires_at, used_at)) = row else {
+        state.db.audit("enroll", "enroll_failed", "unknown token", Some(&ip));
+        return err(StatusCode::UNAUTHORIZED, "invalid enrollment token");
+    };
+    if !used_at.is_empty() { return err(StatusCode::UNAUTHORIZED, "token already used"); }
+    if expires_at < fleetinv_common::utc_now() { return err(StatusCode::UNAUTHORIZED, "token expired"); }
+    let hostname = req.hostname.unwrap_or_else(|| "unknown-host".into());
+    let hostname = hostname.trim().to_string();
+    if hostname.is_empty() || hostname.len() > 253 { return err(StatusCode::BAD_REQUEST, "bad hostname"); }
+    let issued = match ca::issue_client_cert(&state.ca, &hostname) {
+        Ok(c) => c, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("cert issuance failed: {e}")),
+    };
+    {
+        let conn = state.db.0.lock().unwrap();
+        let now = fleetinv_common::utc_now();
+        let _ = conn.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
+            params![now, hostname, id]);
+        let _ = conn.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
+            params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at]);
+    }
+    state.db.audit("enroll", "enroll_ok", &format!("host={hostname} fingerprint={}", issued.fingerprint_sha256), Some(&ip));
+    Json(serde_json::json!({
+        "client_cert_pem": issued.cert_pem,
+        "client_key_pem": issued.key_pem,
+        "ca_pem": state.ca.cert_pem,
+        "expires_at": issued.expires_at,
+        "hostname": hostname,
+    })).into_response()
+}
+
+// ---- report ingestion (mTLS) --------------------------------------------
+async fn report(State(state): State<AppState>, headers: HeaderMap,
+                ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                peer: Option<Extension<PeerCerts>>,
+                body: String) -> Response {
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let Some(Extension(PeerCerts(certs))) = peer else {
+        return err(StatusCode::UNAUTHORIZED, "client certificate required");
+    };
+    let Some(cert) = certs.first() else {
+        return err(StatusCode::UNAUTHORIZED, "client certificate required");
+    };
+    let fp = fingerprint(cert);
+    if state.db.is_cert_revoked(&fp) {
+        state.db.audit("agent", "report_rejected_revoked", &fp, Some(&ip));
+        return err(StatusCode::UNAUTHORIZED, "client certificate revoked");
+    }
+    if state.db.cert_expired(&fp) {
+        return err(StatusCode::UNAUTHORIZED, "client certificate expired — re-enroll");
+    }
+    if let Err(e) = check_no_secrets(&body) {
+        state.db.audit("agent", "report_rejected_secrets", &e, Some(&ip));
+        return err(StatusCode::BAD_REQUEST, &format!("report rejected: {e}"));
+    }
+    let parsed: Result<Report, _> = serde_json::from_str(&body);
+    let Ok(rep) = parsed else {
+        return err(StatusCode::BAD_REQUEST, "invalid report JSON");
+    };
+    if rep.version != 1 { return err(StatusCode::BAD_REQUEST, "unsupported report version"); }
+    // Bind cert to host: CN must match the reported hostname.
+    if let Some(cn) = cert_cn(cert) {
+        if cn != rep.host.hostname {
+            state.db.audit("agent", "report_rejected_cn_mismatch", &format!("cn={cn} host={}", rep.host.hostname), Some(&ip));
+            return err(StatusCode::UNAUTHORIZED, "certificate CN does not match hostname");
+        }
+    }
+    match state.db.store_report(&rep, Some(&fp)) {
+        Ok(_) => {
+            state.db.audit("agent", "report_ok", &format!("host={} software={} patches={}", rep.host.hostname, rep.software.len(), rep.patches.len()), Some(&ip));
+            Json(serde_json::json!({ "status": "ok", "host": rep.host.hostname })).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("store failed: {e}")),
+    }
+}
+
+// ---- admin auth ---------------------------------------------------------
+#[derive(Deserialize)]
+struct LoginReq { username: String, password: String }
+
+async fn login(State(state): State<AppState>, headers: HeaderMap,
+               ConnectInfo(addr): ConnectInfo<SocketAddr>,
+               Json(req): Json<LoginReq>) -> Response {
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let stored: Option<String> = {
+        let conn = state.db.0.lock().unwrap();
+        conn.query_row("SELECT password_hash FROM admins WHERE username = ?1",
+            params![req.username], |r| r.get(0)).ok()
+    };
+    let Some(hash) = stored else {
+        state.db.audit(&req.username, "login_failed", "unknown user", Some(&ip));
+        return err(StatusCode::UNAUTHORIZED, "invalid credentials");
+    };
+    let parsed = match PasswordHash::new(&hash) { Ok(p) => p, Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "bad stored hash") };
+    if Argon2::default().verify_password(req.password.as_bytes(), &parsed).is_err() {
+        state.db.audit(&req.username, "login_failed", "bad password", Some(&ip));
+        return err(StatusCode::UNAUTHORIZED, "invalid credentials");
+    }
+    let token = random_token();
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    {
+        let conn = state.db.0.lock().unwrap();
+        let _ = conn.execute("INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
+            params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
+    }
+    state.db.audit(&req.username, "login_ok", "", Some(&ip));
+    let cookie = format!("fleetinv_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=28800");
+    ([(header::SET_COOKIE, cookie)], Json(serde_json::json!({ "status": "ok", "username": req.username }))).into_response()
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Ok(user) = require_admin(&state, &headers).await {
+        if let Some(tok) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+            .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("fleetinv_session=").map(|s| s.to_string()))) {
+            let conn = state.db.0.lock().unwrap();
+            let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![sha256_hex(&tok)]);
+            let _ = user;
+        }
+    }
+    ([(header::SET_COOKIE, "fleetinv_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")],
+     Json(serde_json::json!({ "status": "ok" }))).into_response()
+}
+
+// ---- admin API ----------------------------------------------------------
+#[derive(Deserialize)]
+struct TokenCreateReq { #[serde(default)] label: String, #[serde(default = "default_exp")] expires_hours: i64 }
+fn default_exp() -> i64 { 24 }
+#[derive(Serialize)]
+struct TokenRow { id: i64, label: String, created_at: String, expires_at: String, used_at: Option<String>, used_by_hostname: Option<String> }
+
+async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let rows: Vec<TokenRow> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, label, created_at, expires_at, used_at, used_by_hostname FROM enrollment_tokens ORDER BY id DESC").unwrap();
+        stmt.query_map([], |r| Ok(TokenRow { id: r.get(0)?, label: r.get(1)?, created_at: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by_hostname: r.get(5)? }))
+            .unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(rows).into_response()
+}
+
+async fn create_token(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<TokenCreateReq>) -> Response {
+    let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
+    let token = random_token();
+    let now = fleetinv_common::utc_now();
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(req.expires_hours.max(1).min(24*7)))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let id: i64 = {
+        let conn = state.db.0.lock().unwrap();
+        match conn.execute("INSERT INTO enrollment_tokens (token_hash, label, created_at, expires_at) VALUES (?1,?2,?3,?4)",
+            params![sha256_hex(&token), req.label, now, expires]) {
+            Ok(_) => conn.last_insert_rowid(),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+        }
+    };
+    state.db.audit(&user, "token_created", &format!("id={id} label={}", req.label), None);
+    // Plaintext token is returned ONCE, here. It is never stored.
+    Json(serde_json::json!({ "id": id, "token": token, "label": req.label, "expires_at": expires })).into_response()
+}
+
+async fn revoke_token(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
+    let conn = state.db.0.lock().unwrap();
+    let n = conn.execute("DELETE FROM enrollment_tokens WHERE id = ?1", params![id]).unwrap_or(0);
+    drop(conn);
+    state.db.audit(&user, "token_revoked", &format!("id={id}"), None);
+    Json(serde_json::json!({ "status": "ok", "deleted": n })).into_response()
+}
+
+async fn list_certs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let rows: Vec<serde_json::Value> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT fingerprint_sha256, serial_hex, hostname, issued_at, expires_at, revoked_at, revoked_reason FROM client_certs ORDER BY issued_at DESC").unwrap();
+        stmt.query_map([], |r| Ok(serde_json::json!({
+            "fingerprint": r.get::<_, String>(0)?, "serial": r.get::<_, String>(1)?,
+            "hostname": r.get::<_, String>(2)?, "issued_at": r.get::<_, String>(3)?,
+            "expires_at": r.get::<_, String>(4)?, "revoked_at": r.get::<_, Option<String>>(5)?,
+            "revoked_reason": r.get::<_, Option<String>>(6)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(rows).into_response()
+}
+
+async fn revoke_cert(State(state): State<AppState>, headers: HeaderMap, Path(fp): Path<String>) -> Response {
+    let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
+    let conn = state.db.0.lock().unwrap();
+    let n = conn.execute("UPDATE client_certs SET revoked_at = ?1, revoked_reason = 'revoked by admin' WHERE fingerprint_sha256 = ?2",
+        params![fleetinv_common::utc_now(), fp]).unwrap_or(0);
+    drop(conn);
+    state.db.audit(&user, "cert_revoked", &fp, None);
+    Json(serde_json::json!({ "status": "ok", "updated": n })).into_response()
+}
+
+async fn list_hosts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let rows: Vec<serde_json::Value> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT h.hostname, h.os_name, h.os_version, h.arch, h.first_seen, h.last_seen,
+                    (SELECT COUNT(*) FROM software s WHERE s.host_id = h.id) AS sw,
+                    (SELECT COUNT(*) FROM patches p WHERE p.host_id = h.id) AS pc,
+                    (SELECT COUNT(*) FROM patches p WHERE p.host_id = h.id AND p.status = 'pending') AS pending
+             FROM hosts h ORDER BY h.hostname").unwrap();
+        stmt.query_map([], |r| Ok(serde_json::json!({
+            "hostname": r.get::<_, String>(0)?, "os_name": r.get::<_, String>(1)?,
+            "os_version": r.get::<_, String>(2)?, "arch": r.get::<_, String>(3)?,
+            "first_seen": r.get::<_, String>(4)?, "last_seen": r.get::<_, String>(5)?,
+            "software_count": r.get::<_, i64>(6)?, "patch_count": r.get::<_, i64>(7)?,
+            "pending_patches": r.get::<_, i64>(8)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(rows).into_response()
+}
+
+async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hostname): Path<String>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let conn = state.db.0.lock().unwrap();
+    let host_id: Option<i64> = conn.query_row("SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
+    let Some(host_id) = host_id else { return err(StatusCode::NOT_FOUND, "host not found"); };
+    let software: Vec<serde_json::Value> = {
+        let mut stmt = conn.prepare("SELECT name_raw, name_normalized, package_id, version, publisher, install_date, source FROM software WHERE host_id = ?1 ORDER BY name_normalized").unwrap();
+        stmt.query_map(params![host_id], |r| Ok(serde_json::json!({
+            "name_raw": r.get::<_, String>(0)?, "name_normalized": r.get::<_, String>(1)?,
+            "package_id": r.get::<_, String>(2)?, "version": r.get::<_, Option<String>>(3)?,
+            "publisher": r.get::<_, Option<String>>(4)?, "install_date": r.get::<_, Option<String>>(5)?,
+            "source": r.get::<_, String>(6)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    let patches: Vec<serde_json::Value> = {
+        let mut stmt = conn.prepare("SELECT patch_id, title, installed, installed_on, reboot_pending, source, status FROM patches WHERE host_id = ?1 ORDER BY patch_id").unwrap();
+        stmt.query_map(params![host_id], |r| Ok(serde_json::json!({
+            "id": r.get::<_, String>(0)?, "title": r.get::<_, Option<String>>(1)?,
+            "installed": r.get::<_, i64>(2)? != 0, "installed_on": r.get::<_, Option<String>>(3)?,
+            "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
+            "status": r.get::<_, Option<String>>(6)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(serde_json::json!({ "hostname": hostname, "software": software, "patches": patches })).into_response()
+}
+
+async fn search_software(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let term = q.get("q").cloned().unwrap_or_default();
+    let like = format!("%{}%", term.to_lowercase());
+    let rows: Vec<serde_json::Value> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source
+             FROM software s JOIN hosts h ON h.id = s.host_id
+             WHERE lower(s.name_normalized) LIKE ?1 OR lower(s.package_id) LIKE ?1
+             ORDER BY s.name_normalized, h.hostname LIMIT 500").unwrap();
+        stmt.query_map(params![like], |r| Ok(serde_json::json!({
+            "hostname": r.get::<_, String>(0)?, "name_raw": r.get::<_, String>(1)?,
+            "name_normalized": r.get::<_, String>(2)?, "package_id": r.get::<_, String>(3)?,
+            "version": r.get::<_, Option<String>>(4)?, "publisher": r.get::<_, Option<String>>(5)?,
+            "source": r.get::<_, String>(6)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(rows).into_response()
+}
+
+async fn list_patches(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let status = q.get("status").cloned();
+    let rows: Vec<serde_json::Value> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut sql = "SELECT h.hostname, p.patch_id, p.title, p.installed, p.reboot_pending, p.source, p.status FROM patches p JOIN hosts h ON h.id = p.host_id".to_string();
+        if status.is_some() { sql.push_str(" WHERE p.status = ?1"); }
+        sql.push_str(" ORDER BY h.hostname, p.patch_id LIMIT 1000");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mapped = if let Some(s) = &status {
+            stmt.query_map(params![s], |r| Ok(serde_json::json!({
+                "hostname": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
+                "title": r.get::<_, Option<String>>(2)?, "installed": r.get::<_, i64>(3)? != 0,
+                "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
+                "status": r.get::<_, Option<String>>(6)?,
+            }))).unwrap().filter_map(|r| r.ok()).collect()
+        } else {
+            stmt.query_map([], |r| Ok(serde_json::json!({
+                "hostname": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
+                "title": r.get::<_, Option<String>>(2)?, "installed": r.get::<_, i64>(3)? != 0,
+                "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
+                "status": r.get::<_, Option<String>>(6)?,
+            }))).unwrap().filter_map(|r| r.ok()).collect()
+        };
+        mapped
+    };
+    Json(rows).into_response()
+}
+
+async fn audit_view(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let rows: Vec<serde_json::Value> = {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT at, actor, action, detail, source_ip FROM audit_log ORDER BY id DESC LIMIT 200").unwrap();
+        stmt.query_map([], |r| Ok(serde_json::json!({
+            "at": r.get::<_, String>(0)?, "actor": r.get::<_, String>(1)?,
+            "action": r.get::<_, String>(2)?, "detail": r.get::<_, String>(3)?,
+            "source_ip": r.get::<_, String>(4)?,
+        }))).unwrap().filter_map(|r| r.ok()).collect()
+    };
+    Json(rows).into_response()
+}
+
+async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let mut out = String::from("hostname,name_raw,name_normalized,package_id,version,publisher,source\n");
+    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    {
+        let conn = state.db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized").unwrap();
+        let rows = stmt.query_map([], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(), r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, String>(6)?,
+        ))).unwrap();
+        for row in rows.flatten() {
+            out.push_str(&format!("{},{},{},{},{},{},{}\n", esc(&row.0), esc(&row.1), esc(&row.2), esc(&row.3), esc(&row.4), esc(&row.5), esc(&row.6)));
+        }
+    }
+    ([(header::CONTENT_TYPE, "text/csv"), (header::CONTENT_DISPOSITION, "attachment; filename=\"fleetinv-software.csv\"")], out).into_response()
+}
+
+// ---- static UI ----------------------------------------------------------
+async fn serve_ui(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    let mut p = state.web_dir.join(&path);
+    if path.is_empty() || path == "/" { p = state.web_dir.join("index.html"); }
+    if !p.exists() { p = state.web_dir.join("index.html"); }
+    match std::fs::read(&p) {
+        Ok(bytes) => {
+            let ct = match p.extension().and_then(|e| e.to_str()) {
+                Some("html") => "text/html", Some("js") => "text/javascript",
+                Some("css") => "text/css", Some("json") => "application/json",
+                Some("svg") => "image/svg+xml", Some("png") => "image/png",
+                _ => "application/octet-stream",
+            };
+            ([(header::CONTENT_TYPE, ct)], bytes).into_response()
+        }
+        Err(_) => (StatusCode::OK, "fleetinv — web UI not built yet. Run `npm run build` in web/ (see README). The API is live at /api/v1/health.").into_response(),
+    }
+}
+async fn serve_index(State(state): State<AppState>) -> Response {
+    serve_ui(State(state), Path("".to_string())).await
+}
+
+// ---- main ---------------------------------------------------------------
+fn ensure_admin(db: &Db, password: Option<String>) -> Result<()> {
+    let count: i64 = {
+        let conn = db.0.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM admins", [], |r| r.get(0))?
+    };
+    if count > 0 { return Ok(()); }
+    let Some(pw) = password else {
+        anyhow::bail!("no admin account yet: set FLEETINV_ADMIN_PASSWORD (min 16 chars) on first run to create the break-glass admin");
+    };
+    if pw.len() < 16 {
+        anyhow::bail!("FLEETINV_ADMIN_PASSWORD must be at least 16 characters");
+    }
+    let mut salt_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let hash = Argon2::default().hash_password(pw.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("{e}"))?.to_string();
+    let conn = db.0.lock().unwrap();
+    conn.execute("INSERT INTO admins (username, password_hash, created_at) VALUES ('admin', ?1, ?2)",
+        params![hash, fleetinv_common::utc_now()])?;
+    println!("fleetinv-server: break-glass admin 'admin' created. Keep this password safe — there is no password reset in v1.");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // rustls needs exactly one CryptoProvider installed explicitly:
+    // both ring and aws-lc-rs can end up enabled transitively, and
+    // auto-detection then panics at startup.
+    let _ = rustls::crypto::CryptoProvider::install_default(
+        rustls::crypto::ring::default_provider());
+    let args = Args::parse();
+    std::fs::create_dir_all(&args.data_dir)?;
+    let db = Arc::new(db::open(&args.data_dir.join("fleetinv.db"))?);
+    ensure_admin(&db, args.admin_password.clone())?;
+    let ca = Arc::new(ca::load_or_create_ca(&args.data_dir)?);
+    let (server_cert_pem, server_key_pem) = ca::load_or_create_server_cert(&ca, &args.data_dir)?;
+
+    let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone() };
+
+    let app = Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/enroll", post(enroll))
+        .route("/api/v1/report", post(report))
+        .route("/api/v1/admin/login", post(login))
+        .route("/api/v1/admin/logout", post(logout))
+        .route("/api/v1/admin/tokens", get(list_tokens).post(create_token))
+        .route("/api/v1/admin/tokens/{id}/revoke", post(revoke_token))
+        .route("/api/v1/admin/certs", get(list_certs))
+        .route("/api/v1/admin/certs/{fingerprint}/revoke", post(revoke_cert))
+        .route("/api/v1/hosts", get(list_hosts))
+        .route("/api/v1/hosts/{hostname}", get(host_detail))
+        .route("/api/v1/software", get(search_software))
+        .route("/api/v1/patches", get(list_patches))
+        .route("/api/v1/audit", get(audit_view))
+        .route("/api/v1/export.csv", get(export_csv))
+        .route("/", get(serve_index))
+        .route("/{*path}", get(serve_ui))
+        .with_state(state);
+
+    // TLS: server cert from the private CA, client certs optional at
+    // the TLS layer (enroll + admin have no client cert) but REQUIRED
+    // by the /report handler, which also checks revocation + CN.
+    let mut roots = RootCertStore::empty();
+    {
+        use rustls::pki_types::pem::PemObject;
+        for cert in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()).flatten() {
+            roots.add(cert)?;
+        }
+    }
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        .allow_unauthenticated()
+        .build().context("build client verifier")?;
+    let server_cert = CertificateDer::pem_slice_iter(server_cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
+    let server_key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes())?;
+    let tls_config = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_cert, server_key)?;
+    let rustls_config = RustlsConfig::from_config(Arc::new(tls_config));
+    let acceptor = PeerCertAcceptor::new(RustlsAcceptor::new(rustls_config));
+
+    println!("fleetinv-server: listening on https://{} (CA: {}, admin: break-glass 'admin')",
+        args.addr, args.data_dir.join("ca.pem").display());
+    println!("fleetinv-server: data dir {}", args.data_dir.display());
+    axum_server::bind(args.addr)
+        .acceptor(acceptor)
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
+    Ok(())
+}

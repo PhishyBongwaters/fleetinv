@@ -1,0 +1,29 @@
+# fleetinv-server — systemd unit (Linux)
+# Copy to /etc/systemd/system/fleetinv-server.service, edit paths/user,
+# then: systemctl daemon-reload && systemctl enable --now fleetinv-server
+# The admin password is set on FIRST run only, via EnvironmentFile.
+# Create /etc/fleetinv/server.env (0600, root only) with:
+#   FLEETINV_ADMIN_PASSWORD=<at-least-16-chars>
+# After the admin exists, the password env is ignored.
+[Unit]
+Description=fleetinv server (read-only software inventory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleetinv
+Group=fleetinv
+WorkingDirectory=/opt/fleetinv
+ExecStart=/opt/fleetinv/fleetinv-server --data-dir /var/lib/fleetinv --addr 0.0.0.0:8443 --web-dir /opt/fleetinv/web/dist
+EnvironmentFile=-/etc/fleetinv/server.env
+Restart=on-failure
+RestartSec=5
+# Hardening: the server only needs its data dir + the binary.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fleetinv
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

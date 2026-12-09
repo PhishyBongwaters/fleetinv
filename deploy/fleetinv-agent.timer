@@ -1,0 +1,11 @@
+[Unit]
+Description=Run fleetinv-agent daily and on boot
+
+[Timer]
+OnBootSec=5min
+OnCalendar=daily
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

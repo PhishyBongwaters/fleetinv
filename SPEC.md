@@ -1,0 +1,284 @@
+# fleetinv — SPEC (as built, v1.0.0)
+
+Status: **Implemented, live-verified on Linux 2026-12-09** (see
+`docs/LIVE-VERIFY.md`). This is a cleaned-up copy of the spec from
+Rob's Proton mail (`full spec`, 2026-12-09 1:43 PM, `SPEC.md —
+fleetinv.md`, 19 sections), with the stack change Rob authorised
+(Rust instead of C++/Go) and the gaps found in review now closed.
+Where this document differs from the original, the difference is
+marked **CHANGED**.
+
+Scope: read-only software and OS patch inventory for Windows and
+Linux servers. Primary consumers: a handful of small-org admins.
+It is not a patch manager, not a vulnerability scanner, and does
+not change host state.
+
+## 1. Purpose
+
+fleetinv is a read-only inventory of installed software and OS patch
+status for Windows/Linux servers. Visibility only. CVE association
+is a later add-on, not v1 — but v1 keeps raw + normalised names,
+versions, publisher, OS build and timestamps so CVE matching can be
+added later without re-collecting.
+
+## 2. Hard rules
+
+- Read-only. No install/remove/update, no service control, no
+  registry writes except the agent's own config/state.
+- No execution of inventory data. Inventory strings are data, never code.
+- Fail soft. Log locally, keep the last good report, never block
+  boot/shutdown.
+- Least privilege. Dedicated low-privilege service account, no admin/root.
+- No secrets in inventory. No passwords, keys, tokens, env vars,
+  connection strings, file contents. The server re-checks every
+  report with a secret scan and rejects it if it carries a secret.
+- TLS everywhere. No plaintext fallback. No `disable TLS` path even
+  behind an env var, in any binary or script.
+
+## 3. Architecture
+
+Agent → HTTPS `POST /api/v1/report` (mTLS after enrollment) →
+server → SQLite → web UI.
+
+- Agent collects, normalises, sends; if offline, queues encrypted
+  at rest and retries next run.
+- Server stores, deduplicates, serves UI/API.
+- UI is read-only except admin enrollment-token management.
+
+## 4. Components
+
+- **fleetinv-agent (Rust)** — single static binary, Windows Service /
+  Linux systemd service (one-shot, run by a timer / Scheduled Task),
+  runs on schedule and on demand, offline queue.
+  **CHANGED:** was C++17 in the original spec. Rust was chosen on
+  Rob's instruction ("do not feel confined to the previous agent's
+  choices") — memory-safe, no runtime on hosts, one toolchain.
+- **fleetinv-server (Rust, axum + rusqlite + rustls)** — single binary,
+  SQLite, HTTPS API + static web UI.
+  **CHANGED:** was Go in the original spec. Rust keeps one language
+  and one toolchain for the whole project.
+- **fleetinv-web (TypeScript/React, Vite)** — admin login, host
+  list/detail, software search, patch-status views, CSV export.
+  Unchanged from the spec.
+
+## 5. Repository layout
+
+```
+fleetinv/
+  agent/    Rust agent (collect_linux.rs, collect_windows.rs, queue.rs)
+  server/   Rust server (ca.rs, db.rs, main.rs)
+  web/      React UI (src/App.tsx)
+  common/   shared payload types, normalisation, secret scan
+  deploy/   systemd units, Windows notes, config examples, CA backup
+  docs/     live verification log
+  README.md SPEC.md
+```
+
+## 6. Agent specification
+
+### 6.1 Language / dependencies
+
+Rust (stable), `rustls`, `serde_json`, `reqwest`, `aes-gcm` for the
+queue. No OpenSSL dependency in the Rust code.
+
+### 6.2 Runtime behaviour
+
+Start, load config, check server reachability, collect, normalise,
+send if online else queue encrypted-at-rest locally, exit. Exit code
+is 0 even when the server is unreachable (queued) — the agent never
+blocks boot/shutdown.
+
+### 6.3 Configuration
+
+Config file only (`agent.conf`: `server_url`, plus `FLEETINV_*` env /
+CLI flags). No secrets in config beyond paths — the enrollment token
+is CLI-only, never stored. `server_url` must be `https://`; anything
+else is rejected.
+
+### 6.4 Enrollment
+
+Admin creates a one-time enrollment token in the UI. The agent
+presents it once over TLS (CA pinned — the CA cert must already be
+in the agent data dir, placed there by the admin) to obtain a client
+certificate / per-host credential. The token is single-use, default
+24 h expiry, stored only as a SHA-256 hash, and is never stored in
+the inventory. Client cert: 90 days, CN = hostname, ClientAuth only.
+
+### 6.5 Scheduling
+
+Default daily + on-boot with jitter (systemd timer:
+`OnBootSec=5min`, `OnCalendar=daily`, `RandomizedDelaySec=15min`;
+Windows: Scheduled Task daily + at startup). Manual run supported
+(`fleetinv-agent` with no timer). Per-host interval override: **not
+in v1** — scheduling stays host-local (open item resolved).
+
+## 7. Collection
+
+### 7.1 Host identity
+
+Hostname, OS name/version/arch, agent version, first/last seen,
+hardware UUID where available without privilege escalation.
+(On Linux, `/sys/class/dmi/id/product_uuid` is usually root-only,
+so a low-priv agent reports it as `unknown` — by design.)
+
+### 7.2 OS
+
+Windows: version/build/edition via registry + OS APIs. Linux:
+`/etc/os-release`, kernel, arch.
+
+### 7.3 Installed software
+
+- Windows: HKLM uninstall keys (64-bit and 32-bit views),
+  DisplayName/DisplayVersion/Publisher/InstallDate.
+  **HKCU is NOT read** (open item resolved: default no — per-user,
+  noisy, not a reliable fleet source).
+- Linux: `dpkg-query` / `rpm -qa` read-only queries, plus flatpak
+  and snap as optional sources. **Snap ships in v1.0** (open item
+  resolved — the payload already supports optional sources and the
+  collectors are read-only).
+
+### 7.4 Patch status
+
+- Windows: KB list (`Get-HotFix`) + reboot-pending flag (CBS markers).
+- Linux: pending updates from `apt` / `dnf` / `yum` check-only modes
+  where available, otherwise `unknown` — never assume patched.
+
+### 7.5 Integrity rules
+
+Every field tagged with its source. Unknown/unavailable is explicit,
+not blank. Timestamps in UTC ISO-8601.
+
+### 7.6 Normalisation
+
+Lower-case package IDs where OS-appropriate (dpkg/rpm/flatpak/snap;
+Windows registry IDs keep case), trim whitespace, strip publisher
+marketing suffixes only via allow-list (`Inc.`, `LLC`, `Ltd.`,
+`Corp.`, `Corporation`, `GmbH`, `Co.`, `Company`), keep raw +
+normalised name.
+
+## 8. Data model
+
+SQLite tables: `hosts`, `reports`, `software`, `patches`,
+`enrollment_tokens` (hashed), `client_certs` (fingerprint, serial,
+revocation), `admins`, `sessions`, `audit_log`. Indexes on
+`software(host_id)`, `software(name_normalized)`,
+`software(package_id)`, `patches(host_id)`, `patches(status)`.
+Foreign keys on. Latest report per host is the current view;
+report rows are kept for history.
+
+## 9. API
+
+Versioned REST under `/api/v1`:
+
+- `POST /api/v1/report` — host report ingestion (mTLS, CN = hostname).
+- `POST /api/v1/enroll` — one-time token → client cert.
+- `GET /api/v1/hosts`, `GET /api/v1/hosts/:hostname`,
+  `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
+  `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
+- Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
+- `GET /api/v1/health` — no auth.
+
+## 10. Auth, authorisation, enrollment tokens
+
+Admin (web) auth is separate from agent credentials. Admin: one
+break-glass local account in v1 (`admin`, Argon2 hash, 8-hour
+sessions, cookie `HttpOnly; Secure; SameSite=Lax`). Agent: mTLS
+client certs (see §6.4). One-time enrollment tokens stored only as
+hashes; token create/list/revoke; audit logging of every admin
+action with timestamp + source IP.
+
+**Known v1 trade-off:** one shared break-glass account for a
+handful of admins means audit shows the account, not the person.
+Accepted for v1; per-admin accounts / SSO later.
+
+## 11. Report payload
+
+Versioned JSON (`version: 1`) with `host`, `os`, `software[]` and
+`patches[]` arrays, collector versions and per-source status, UTC
+timestamps. Example shape is the `fleetinv-common::Report` type
+(`common/src/lib.rs`). The server rejects a payload that fails the
+secret scan or has an unsupported version.
+
+## 12. Web UI
+
+Dashboard, host list/detail, fleet-wide software search,
+patch-status views, enrollment-token admin, client-cert list/revoke,
+audit view, CSV export. Read-only except token management.
+
+## 13. Deployment
+
+Single server binary + static web assets (`web/dist`, served by the
+server — no separate web server), TLS termination in the server
+itself (rustls, private CA), systemd / Windows Service examples in
+`deploy/`, config file examples.
+
+## 14. Operations
+
+- Backup: copy the SQLite file + config + CA files (server stopped).
+  CA key backup is separate — see `deploy/ca-backup.sh`.
+- Structured logging without secrets (server logs to stdout;
+  agent logs to stderr / journal).
+- Retention: latest report per host is the current view; report
+  rows are kept for history. Configurable retention (purge by age)
+  is a follow-up, not v1.
+
+## 15. Testing
+
+- Unit tests for normalisers, dpkg/rpm/apt parsers, fake
+  Windows/Linux data, TLS/enrollment (CA + client-cert round-trip),
+  offline-queue round-trip, and a no-secrets-in-payload test.
+- Live end-to-end on Linux: server start, enrollment, agent report,
+  host + software + patches in the API/UI — see `docs/LIVE-VERIFY.md`.
+- Windows agent: cross-compiled for `x86_64-pc-windows-gnu`, **not
+  run live** (no Windows host in the build VM).
+
+## 16. Acceptance criteria
+
+- [x] TLS-only (no plaintext listener, no disable-TLS path).
+- [x] Read-only (agent collects only; UI cannot change hosts).
+- [x] Offline-tolerant (encrypted queue, retry next run).
+- [x] Windows + Linux reporting (Linux live; Windows compiled, see §15).
+- [x] Admin-only token management (session auth on every admin route).
+
+## 17. Repository layout
+
+Final tree — see §5 above.
+
+## 18. Open items — resolved
+
+- Exact TLS backend: **rustls** (agent + server).
+- Snap in v1.0 or v1.1: **v1.0**.
+- Windows agent reads HKCU uninstall keys: **no**.
+- Per-host interval override in the API or host-local scheduling:
+  **host-local in v1**.
+
+## 19. Rules for the implementer
+
+- Do not add a `disable TLS` path even behind an env var in any
+  binary or script.
+- Do not store secrets in plaintext logs, error strings or the
+  database (tokens are hashes only; admin password is Argon2).
+- Do not widen the API surface beyond §10 without updating the spec.
+- Any new collector is optional until it meets the integrity rules
+  in §7.5.
+- Every security-relevant behaviour gets a test in §15 before it is
+  called done.
+- If a requirement is impossible as written, stop and report the
+  conflict rather than silently deviating.
+
+### Cert lifecycle (gap closed in v1 — was unspecified in the original)
+
+- Private CA, 10 years, `ca.pem` / `ca-key.pem` (0600), backed up
+  separately, never in repo or DB.
+- Server cert from the same CA, 2 years, SANs localhost / fleetinv /
+  127.0.0.1. Agents pin the CA, not the leaf.
+- Client certs 90 days, CN = hostname. Revocation is a server-side
+  blocklist checked on every report (no CRL file in v1).
+- Enrollment tokens single-use, default 24 h, max 7 days.
+
+### Offline queue encryption (gap closed in v1 — was unspecified)
+
+- Random 256-bit key generated on the agent's first run, stored at
+  `<data_dir>/queue.key` (0600). Never leaves the host, never sent
+  to the server. Queue files are AES-256-GCM. Key loss = queued
+  reports unrecoverable (safe by design — inventory data only).

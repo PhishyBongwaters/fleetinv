@@ -1,0 +1,4 @@
+# fleetinv-agent config — copy to <data_dir>/agent.conf
+# CLI flags and FLEETINV_* env vars win over this file.
+# No secrets in this file. The enrollment token is CLI-only, never stored.
+server_url=https://fleetinv.example:8443

@@ -1,0 +1,17 @@
+# Rust
+/target/
+# Cargo.lock is intentionally committed (binary workspace, reproducible builds)
+# Node
+web/node_modules/
+web/dist/
+# Runtime data — never commit CA keys, DBs, certs or queue keys
+data/
+*.db
+*.pem
+*.key
+queue.key
+# Editor / OS
+.DS_Store
+*.swp
+
+web/tsconfig.tsbuildinfo

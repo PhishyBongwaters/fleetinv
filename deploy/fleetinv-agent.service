@@ -1,0 +1,22 @@
+# fleetinv-agent — systemd service + timer (Linux)
+# The agent runs ONCE per invocation; the timer runs it daily + on boot.
+# Copy both files to /etc/systemd/system/, then:
+#   systemctl daemon-reload && systemctl enable --now fleetinv-agent.timer
+# Edit --server-url to your server. The agent runs as a dedicated
+# low-privilege user (fleetinv-agent), never root, never admin.
+# First: place the server CA at /var/lib/fleetinv-agent/ca.pem (0600),
+# then enroll once as root (to write the certs), then chown the data
+# dir to fleetinv-agent:
+#   fleetinv-agent --server-url https://<server>:8443 \
+#     --data-dir /var/lib/fleetinv-agent --enroll <TOKEN>
+[Unit]
+Description=fleetinv agent (read-only inventory, one run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=fleetinv-agent
+Group=fleetinv-agent
+ExecStart=/usr/local/bin/fleetinv-agent --server-url https://fleetinv.example:8443 --data-dir /var/lib/fleetinv-agent
+# Never blocks boot/shutdown: a failed run is queued, not fatal.
