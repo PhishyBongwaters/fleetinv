@@ -10,11 +10,14 @@ no Rust or Node on the host:
 ```bash
 git clone https://github.com/PhishyBongwaters/fleetinv
 cd fleetinv
-cp server.env.example server.env   # set a real password + SANs
+cp server.env.example server.env   # set a real password (min 16 chars) + SANs
+chmod 600 server.env
 docker compose up -d --build
 ```
 
-Manual build:
+Then open `https://<server>:8443/` and sign in as `admin`.
+
+Manual build (no Docker):
 
 ```bash
 git clone https://github.com/PhishyBongwaters/fleetinv
@@ -27,15 +30,15 @@ cd web && npm install && npm run build
 
 ```bash
 # 1. Create a token in the web UI, then on the host:
-fleetinv-agent --server-url https://1070-d.tail8977ff.ts.net:8444 \
+fleetinv-agent --server-url https://<server>:8443 \
   --data-dir /var/lib/fleetinv-agent --enroll <TOKEN>
 
 # 2. Send a report:
-fleetinv-agent --server-url https://1070-d.tail8977ff.ts.net:8444 \
+fleetinv-agent --server-url https://<server>:8443 \
   --data-dir /var/lib/fleetinv-agent
 ```
 
-See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The fleet CA is embedded in the agent binary — distribution is the binary alone.
+See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The fleet CA is embedded in the agent binary — distribution is the binary alone. If the fleet CA is renewed, run the existing agent with `--ca-file <new ca.pem>` instead of rebuilding it (see [docs/configuration.md](docs/configuration.md)).
 
 ## Features
 
@@ -46,7 +49,7 @@ See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The 
 
 ## Documentation
 
-- [docs/install.md](docs/install.md) — install and run the server
+- [docs/install.md](docs/install.md) — install and run the server (Docker Compose, manual build, and building both agents in a container with `Dockerfile.agent`)
 - [docs/enroll.md](docs/enroll.md) — register a host
 - [docs/configuration.md](docs/configuration.md) — server and agent options
 - [docs/troubleshooting.md](docs/troubleshooting.md) — common errors
