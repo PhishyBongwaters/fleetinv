@@ -10,6 +10,8 @@ pub struct Db(pub Mutex<Connection>);
 
 pub fn open(path: &Path) -> Result<Db> {
     let conn = Connection::open(path)?;
+    // WAL (§5.2): reads no longer block behind the ingest write lock.
+    let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS hosts (
@@ -102,7 +104,48 @@ pub fn open(path: &Path) -> Result<Db> {
            source_ip TEXT
          );",
     )?;
+    migrate(&conn)?;
     Ok(Db(Mutex::new(conn)))
+}
+
+/// Schema migrations, gated on PRAGMA user_version (§5.3).
+///
+/// v0 is the original schema (no events tables). v1 adds the
+/// append-only change-event tables for §1 Option B. Every migration
+/// is idempotent: a fresh DB gets v1 directly, an existing DB is
+/// upgraded in place and its rows are kept.
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS software_events (
+               id INTEGER PRIMARY KEY,
+               host_id INTEGER NOT NULL REFERENCES hosts(id),
+               package_id TEXT NOT NULL,
+               source TEXT NOT NULL,
+               event TEXT NOT NULL,
+               from_version TEXT,
+               to_version TEXT,
+               at TEXT NOT NULL,
+               report_id INTEGER NOT NULL REFERENCES reports(id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_software_events_host ON software_events(host_id, at);
+             CREATE TABLE IF NOT EXISTS patch_events (
+               id INTEGER PRIMARY KEY,
+               host_id INTEGER NOT NULL REFERENCES hosts(id),
+               patch_id TEXT NOT NULL,
+               source TEXT NOT NULL,
+               event TEXT NOT NULL,
+               from_version TEXT,
+               to_version TEXT,
+               at TEXT NOT NULL,
+               report_id INTEGER NOT NULL REFERENCES reports(id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_patch_events_host ON patch_events(host_id, at);
+             PRAGMA user_version = 1;",
+        )?;
+    }
+    Ok(())
 }
 
 impl Db {
@@ -142,6 +185,34 @@ impl Db {
         tx.execute("INSERT INTO reports (host_id, collected_at, received_at, software_count, patch_count, cert_fingerprint) VALUES (?1,?2,?3,?4,?5,?6)",
             params![host_id, report.collected_at, now, report.software.len() as i64, report.patches.len() as i64, cert_fingerprint.unwrap_or("")])?;
         let report_id = tx.last_insert_rowid();
+        // §1 Option B — snapshot + append-only event log. Before the
+        // snapshot is replaced, read the host's current rows, then
+        // diff old vs new on (package_id, source) / (patch_id, source)
+        // and append one event row per change. Re-reporting an
+        // unchanged host appends zero events: "no change" is an
+        // answerable result, not a silent gap.
+        // Identity note: source is part of the key — a flatpak→dpkg
+        // transition for the same package is not a phantom version
+        // change, and apt pending vs dpkg-log installed rows for the
+        // same package are different rows with the same id.
+        // Patches have no version field; the from/to slots carry the
+        // patch status (installed / pending / unknown).
+        let mut old_sw: std::collections::BTreeMap<(String, String), Option<String>> = Default::default();
+        {
+            let mut stmt = tx.prepare("SELECT package_id, source, version FROM software WHERE host_id = ?1")?;
+            let rows = stmt.query_map(params![host_id], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+            )))?;
+            for row in rows { let (p, s, v) = row?; old_sw.insert((p, s), v); }
+        }
+        let mut old_pa: std::collections::BTreeMap<(String, String), Option<String>> = Default::default();
+        {
+            let mut stmt = tx.prepare("SELECT patch_id, source, status FROM patches WHERE host_id = ?1")?;
+            let rows = stmt.query_map(params![host_id], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+            )))?;
+            for row in rows { let (p, s, v) = row?; old_pa.insert((p, s), v); }
+        }
         // Latest view: drop this host's old software/patch rows, insert new.
         tx.execute("DELETE FROM software WHERE host_id = ?1", params![host_id])?;
         tx.execute("DELETE FROM patches WHERE host_id = ?1", params![host_id])?;
@@ -152,6 +223,40 @@ impl Db {
         for p in &report.patches {
             tx.execute("INSERT INTO patches (report_id, host_id, patch_id, title, installed, installed_on, reboot_pending, source, status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![report_id, host_id, p.id, p.title, p.installed as i64, p.installed_on, p.reboot_pending as i64, p.source, p.status])?;
+        }
+        for s in &report.software {
+            let key = (s.package_id.clone(), s.source.clone());
+            match old_sw.remove(&key) {
+                None => tx.execute(
+                    "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'added',NULL,?4,?5,?6)",
+                    params![host_id, s.package_id, s.source, s.version, now, report_id])?,
+                Some(old_v) if old_v != s.version => tx.execute(
+                    "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'version_changed',?4,?5,?6,?7)",
+                    params![host_id, s.package_id, s.source, old_v, s.version, now, report_id])?,
+                Some(_) => 0,
+            };
+        }
+        for ((pkg, src), v) in &old_sw {
+            tx.execute(
+                "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
+                params![host_id, pkg, src, v, now, report_id])?;
+        }
+        for p in &report.patches {
+            let key = (p.id.clone(), p.source.clone());
+            match old_pa.remove(&key) {
+                None => tx.execute(
+                    "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'added',NULL,?4,?5,?6)",
+                    params![host_id, p.id, p.source, p.status, now, report_id])?,
+                Some(old_v) if old_v != p.status => tx.execute(
+                    "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'version_changed',?4,?5,?6,?7)",
+                    params![host_id, p.id, p.source, old_v, p.status, now, report_id])?,
+                Some(_) => 0,
+            };
+        }
+        for ((pid, src), v) in &old_pa {
+            tx.execute(
+                "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
+                params![host_id, pid, src, v, now, report_id])?;
         }
         tx.commit()?;
         Ok(report_id)
@@ -174,5 +279,143 @@ impl Db {
             Some(e) => e < fleetinv_common::utc_now(),
             None => false, // unknown cert: TLS already verified it chains to the CA
         }
+    }
+
+    /// Change events for one host, newest first.
+    /// Returns (kind, id, source, event, from_version, to_version, at, report_id)
+    /// where kind is "software" or "patch".
+    pub fn events_for_host(&self, hostname: &str, limit: i64) -> Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)> {
+        let conn = self.0.lock().unwrap();
+        let host_id: Option<i64> = conn.query_row(
+            "SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
+        let Some(host_id) = host_id else { return vec![]; };
+        let mut rows: Vec<(String, String, String, String, Option<String>, Option<String>, String, i64, i64)> = Vec::new();
+        {
+            let mut s = conn.prepare("SELECT 'software', package_id, source, event, from_version, to_version, at, report_id, id FROM software_events WHERE host_id = ?1").unwrap();
+            for r in s.query_map(params![host_id], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+            ))).unwrap().filter_map(|r| r.ok()) { rows.push(r); }
+        }
+        {
+            let mut s = conn.prepare("SELECT 'patch', patch_id, source, event, from_version, to_version, at, report_id, id FROM patch_events WHERE host_id = ?1").unwrap();
+            for r in s.query_map(params![host_id], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+            ))).unwrap().filter_map(|r| r.ok()) { rows.push(r); }
+        }
+        rows.sort_by(|a, b| b.7.cmp(&a.7).then(b.8.cmp(&a.8)));
+        rows.into_iter().take(limit.max(1) as usize)
+            .map(|(k, id, src, ev, fv, tv, at, rid, _)| (k, id, src, ev, fv, tv, at, rid))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetinv_common::*;
+
+    fn test_report(pkgs: &[(&str, &str)], patches: &[(&str, &str)]) -> Report {
+        let host = HostIdentity {
+            hostname: "web01".into(), os_name: "Debian GNU/Linux".into(),
+            os_version: "13".into(), arch: "x86_64".into(),
+            agent_version: "1.0.0".into(), hardware_uuid: None,
+        };
+        let os = OsInfo { name: "Debian GNU/Linux".into(), version: "13".into(),
+            build: None, edition: None, arch: "x86_64".into(), kernel: None };
+        let mut r = Report::new(host, os);
+        for (name, ver) in pkgs {
+            r.software.push(SoftwareItem {
+                name_raw: name.to_string(), name_normalized: normalize_name(name),
+                package_id: name.to_string(), version: Some(ver.to_string()),
+                publisher: None, install_date: None, source: "dpkg".into(),
+            });
+        }
+        for (id, status) in patches {
+            r.patches.push(PatchItem {
+                id: id.to_string(), title: None, installed: *status == "installed",
+                installed_on: None, reboot_pending: false,
+                source: "apt".into(), status: Some(status.to_string()),
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn history_events_option_b() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        let a = test_report(
+            &[("curl", "8.14.1"), ("openssl", "3.0.16"), ("vim", "9.1")],
+            &[("curl", "pending")]);
+        db.store_report(&a, None).unwrap();
+        // First report: everything is "added".
+        let ev = db.events_for_host("web01", 100);
+        assert_eq!(ev.len(), 4);
+        assert!(ev.iter().all(|e| e.3 == "added"));
+
+        // Second report: curl upgraded, openssl removed, git added, vim unchanged.
+        let b = test_report(
+            &[("curl", "8.14.2"), ("vim", "9.1"), ("git", "2.40")],
+            &[("curl", "installed")]);
+        db.store_report(&b, None).unwrap();
+        let ev = db.events_for_host("web01", 100);
+        // 4 added (first report) + 4 new events = 8 total: 3 software
+        // (curl changed, openssl removed, git added) + 1 patch
+        // (curl pending -> installed).
+        assert_eq!(ev.len(), 8);
+        let new: Vec<_> = ev.iter().filter(|e| e.7 == 2).collect();
+        assert_eq!(new.len(), 4);
+        let curl = new.iter().find(|e| e.1 == "curl" && e.0 == "software").unwrap();
+        assert_eq!(curl.3, "version_changed");
+        assert_eq!(curl.4.as_deref(), Some("8.14.1"));
+        assert_eq!(curl.5.as_deref(), Some("8.14.2"));
+        assert!(new.iter().any(|e| e.1 == "openssl" && e.3 == "removed"));
+        assert!(new.iter().any(|e| e.1 == "git" && e.3 == "added"));
+        assert!(!new.iter().any(|e| e.1 == "vim"));
+
+        // Third report, identical to the second: zero new events.
+        db.store_report(&b, None).unwrap();
+        let ev = db.events_for_host("web01", 100);
+        assert_eq!(ev.len(), 8);
+        assert!(!ev.iter().any(|e| e.7 == 3));
+    }
+
+    #[test]
+    fn migrate_legacy_v0_db() {
+        // Build a v0 database by hand (old schema, user_version 0),
+        // then open() must upgrade it in place and keep its rows.
+        let dir = std::env::temp_dir().join(format!("fleetinv-mig-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleetinv.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 0;
+                 CREATE TABLE hosts (id INTEGER PRIMARY KEY, hostname TEXT NOT NULL UNIQUE, os_name TEXT NOT NULL DEFAULT '', os_version TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '', hardware_uuid TEXT, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL);
+                 CREATE TABLE reports (id INTEGER PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES hosts(id), collected_at TEXT NOT NULL, received_at TEXT NOT NULL, software_count INTEGER NOT NULL DEFAULT 0, patch_count INTEGER NOT NULL DEFAULT 0, cert_fingerprint TEXT);
+                 CREATE TABLE software (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL REFERENCES reports(id), host_id INTEGER NOT NULL REFERENCES hosts(id), name_raw TEXT NOT NULL, name_normalized TEXT NOT NULL, package_id TEXT NOT NULL, version TEXT, publisher TEXT, install_date TEXT, source TEXT NOT NULL);
+                 CREATE TABLE patches (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL REFERENCES reports(id), host_id INTEGER NOT NULL REFERENCES hosts(id), patch_id TEXT NOT NULL, title TEXT, installed INTEGER NOT NULL DEFAULT 0, installed_on TEXT, reboot_pending INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL, status TEXT);
+                 CREATE TABLE enrollment_tokens (id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, used_by_hostname TEXT);
+                 CREATE TABLE client_certs (id INTEGER PRIMARY KEY, fingerprint_sha256 TEXT NOT NULL UNIQUE, serial_hex TEXT NOT NULL, hostname TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, revoked_reason TEXT);
+                 CREATE TABLE admins (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE sessions (id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, username TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, source_ip TEXT);
+                 CREATE TABLE audit_log (id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', source_ip TEXT);
+                 INSERT INTO hosts (id, hostname, first_seen, last_seen) VALUES (1, 'legacy-host', '2026-12-01T00:00:00Z', '2026-12-09T00:00:00Z');",
+            ).unwrap();
+        }
+        let db = open(&path).unwrap();
+        let version: i64 = db.0.lock().unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        let kept: String = db.0.lock().unwrap()
+            .query_row("SELECT hostname FROM hosts WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "legacy-host");
+        // Events tables exist and accept a row via a fresh report.
+        db.store_report(&test_report(&[("curl", "8.14.1")], &[]), None).unwrap();
+        assert_eq!(db.events_for_host("web01", 10).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

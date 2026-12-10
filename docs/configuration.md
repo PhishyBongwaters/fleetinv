@@ -9,6 +9,7 @@
 | `FLEETINV_WEB_DIR` | `../web/dist` | Directory containing the built web UI |
 | `FLEETINV_ADMIN_PASSWORD` | — | Break-glass admin password, required on first run only, minimum 16 characters |
 | `FLEETINV_SERVER_SANS` | `localhost,fleetinv,127.0.0.1` | Comma-separated DNS names and IP addresses for the server certificate |
+| `FLEETINV_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` for the audit-log source IP. Only enable when a reverse proxy you control sets the header; otherwise the header is client-controlled and ignored. |
 
 Set `FLEETINV_SERVER_SANS` to the real hostname/IP clients use (for example `fleetinv.example.com,10.0.0.5`) — the server certificate must cover it, so clients need no hosts-file edits.
 

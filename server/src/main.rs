@@ -51,13 +51,18 @@ struct Args {
     web_dir: PathBuf,
     /// Comma-separated SANs for the server certificate (DNS names or
     /// IPs). Default: localhost,fleetinv,127.0.0.1. Set this to cover
-    /// the real hostname/IP clients use — e.g. on 1070-d:
-    /// localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122
-    /// No hosts-file edits are needed if the client URL is in this list.
-    /// Only used when server-cert.pem is first generated; to change it
-    /// later, delete server-cert.pem + server-key.pem and restart.
+    /// the real hostname/IP clients use. No hosts-file edits are
+    /// needed if the client URL is in this list. Only used when
+    /// server-cert.pem is first generated; to change it later, delete
+    /// server-cert.pem + server-key.pem and restart.
     #[arg(long, env = "FLEETINV_SERVER_SANS", default_value = "localhost,fleetinv,127.0.0.1")]
     server_sans: String,
+    /// Trust X-Forwarded-For for the audit-log source IP. Default off:
+    /// with no trusted reverse proxy in front of the server, the
+    /// header is client-controlled and must not be trusted (§5.1).
+    /// Only enable this when a proxy you control sets the header.
+    #[arg(long, env = "FLEETINV_TRUST_PROXY", default_value_t = false)]
+    trust_proxy: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +70,7 @@ struct AppState {
     db: Arc<Db>,
     ca: Arc<ca::Ca>,
     web_dir: PathBuf,
+    trust_proxy: bool,
 }
 
 // ---- mTLS peer-cert acceptor -------------------------------------------
@@ -117,12 +123,16 @@ fn sha256_hex(s: &str) -> String { hex::encode(sha2::Sha256::digest(s.as_bytes()
 fn random_token() -> String {
     let mut b = [0u8; 32];
     rand::rng().fill_bytes(&mut b);
-    // base64url without padding, via hex for simplicity + URL safety
+    // hex (64 chars, 256 bits of entropy) for simplicity + URL safety
     hex::encode(b)
 }
-fn source_ip(headers: &HeaderMap, connect: Option<ConnectInfo<SocketAddr>>) -> String {
-    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        return v.split(',').next().unwrap_or("").trim().to_string();
+fn source_ip(headers: &HeaderMap, connect: Option<ConnectInfo<SocketAddr>>, trust_proxy: bool) -> String {
+    // §5.1: X-Forwarded-For is client-controlled. Honor it only when
+    // the server runs behind a trusted proxy (FLEETINV_TRUST_PROXY).
+    if trust_proxy {
+        if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            return v.split(',').next().unwrap_or("").trim().to_string();
+        }
     }
     connect.map(|c| c.0.ip().to_string()).unwrap_or_else(|| "unknown".into())
 }
@@ -163,7 +173,7 @@ struct EnrollReq { token: String, hostname: Option<String> }
 async fn enroll(State(state): State<AppState>, headers: HeaderMap,
                 ConnectInfo(addr): ConnectInfo<SocketAddr>,
                 Json(req): Json<EnrollReq>) -> Response {
-    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let hash = sha256_hex(&req.token);
     let row: Option<(i64, String, String)> = {
         let conn = state.db.0.lock().unwrap();
@@ -206,7 +216,7 @@ async fn report(State(state): State<AppState>, headers: HeaderMap,
                 ConnectInfo(addr): ConnectInfo<SocketAddr>,
                 peer: Option<Extension<PeerCerts>>,
                 body: String) -> Response {
-    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let Some(Extension(PeerCerts(certs))) = peer else {
         return err(StatusCode::UNAUTHORIZED, "client certificate required");
     };
@@ -253,7 +263,7 @@ struct LoginReq { username: String, password: String }
 async fn login(State(state): State<AppState>, headers: HeaderMap,
                ConnectInfo(addr): ConnectInfo<SocketAddr>,
                Json(req): Json<LoginReq>) -> Response {
-    let ip = source_ip(&headers, Some(ConnectInfo(addr)));
+    let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let stored: Option<String> = {
         let conn = state.db.0.lock().unwrap();
         conn.query_row("SELECT password_hash FROM admins WHERE username = ?1",
@@ -411,6 +421,19 @@ async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hos
     Json(serde_json::json!({ "hostname": hostname, "software": software, "patches": patches })).into_response()
 }
 
+async fn host_events(State(state): State<AppState>, headers: HeaderMap,
+    Path(hostname): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(1, 1000);
+    let events: Vec<serde_json::Value> = state.db.events_for_host(&hostname, limit).into_iter()
+        .map(|(kind, id, source, event, from_version, to_version, at, report_id)| serde_json::json!({
+            "kind": kind, "id": id, "source": source, "event": event,
+            "from_version": from_version, "to_version": to_version,
+            "at": at, "report_id": report_id,
+        })).collect();
+    Json(serde_json::json!({ "hostname": hostname, "events": events })).into_response()
+}
+
 async fn search_software(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let term = q.get("q").cloned().unwrap_or_default();
@@ -557,7 +580,7 @@ async fn main() -> Result<()> {
     let (server_cert_pem, server_key_pem) =
         ca::load_or_create_server_cert(&ca, &args.data_dir, &server_sans)?;
 
-    let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone() };
+    let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone(), trust_proxy: args.trust_proxy };
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
@@ -571,6 +594,7 @@ async fn main() -> Result<()> {
         .route("/api/v1/admin/certs/{fingerprint}/revoke", post(revoke_cert))
         .route("/api/v1/hosts", get(list_hosts))
         .route("/api/v1/hosts/{hostname}", get(host_detail))
+        .route("/api/v1/hosts/{hostname}/events", get(host_events))
         .route("/api/v1/software", get(search_software))
         .route("/api/v1/patches", get(list_patches))
         .route("/api/v1/audit", get(audit_view))

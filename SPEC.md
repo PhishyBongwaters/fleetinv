@@ -192,11 +192,27 @@ normalised name.
 
 SQLite tables: `hosts`, `reports`, `software`, `patches`,
 `enrollment_tokens` (hashed), `client_certs` (fingerprint, serial,
-revocation), `admins`, `sessions`, `audit_log`. Indexes on
+revocation), `admins`, `sessions`, `audit_log`, plus
+`software_events` and `patch_events` (append-only change history,
+§1 Option B). Indexes on
 `software(host_id)`, `software(name_normalized)`,
 `software(package_id)`, `patches(host_id)`, `patches(status)`.
 Foreign keys on. Latest report per host is the current view;
 report rows are kept for history.
+
+History (Option B): each ingest diffs the new report against the
+host's current rows on `(package_id, source)` / `(patch_id,
+source)` and appends one event per change — `added`,
+`version_changed`, `removed` — with from/to versions, timestamp,
+and report id. Re-reporting an unchanged host appends zero events.
+Patches have no version field, so their from/to slots carry the
+patch status (`installed` / `pending` / `unknown`). The snapshot
+tables are never read as history; the event tables are.
+
+Schema migrations: `PRAGMA user_version` gates upgrades. v1 adds
+the event tables. A fresh database is created at v1; an existing
+database is upgraded in place with its rows kept. WAL is enabled
+(`PRAGMA journal_mode=WAL`) so reads do not block behind ingest.
 
 ## 9. API
 
@@ -205,6 +221,8 @@ Versioned REST under `/api/v1`:
 - `POST /api/v1/report` — host report ingestion (mTLS, CN = hostname).
 - `POST /api/v1/enroll` — one-time token → client cert.
 - `GET /api/v1/hosts`, `GET /api/v1/hosts/:hostname`,
+  `GET /api/v1/hosts/:hostname/events?limit=` (change events, newest
+  first, default 100, max 1000),
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
