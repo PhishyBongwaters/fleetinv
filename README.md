@@ -4,6 +4,18 @@ fleetinv is a read-only inventory of installed software and OS patch status for 
 
 ## Quick start
 
+Production — Docker Compose is the only requirement on the server,
+no Rust or Node on the host:
+
+```bash
+git clone https://github.com/PhishyBongwaters/fleetinv
+cd fleetinv
+cp server.env.example server.env   # set a real password + SANs
+docker compose up -d --build
+```
+
+Manual build:
+
 ```bash
 git clone https://github.com/PhishyBongwaters/fleetinv
 cd fleetinv

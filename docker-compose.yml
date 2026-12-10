@@ -1,0 +1,25 @@
+# fleetinv — production deployment. Docker only: no Rust, no Node,
+# no cargo on the host. The server image builds both in-container.
+#
+# 1. cp server.env.example server.env  (0600) and set a real password + SANs
+# 2. docker compose up -d --build
+# 3. Open https://<host>:8443/ and sign in as admin
+services:
+  server:
+    build: .
+    image: fleetinv-server:latest
+    container_name: fleetinv-server
+    restart: unless-stopped
+    env_file:
+      - server.env
+    environment:
+      FLEETINV_ADDR: "0.0.0.0:8443"
+      FLEETINV_DATA_DIR: /var/lib/fleetinv
+      FLEETINV_WEB_DIR: /opt/fleetinv/web/dist
+    ports:
+      - "8443:8443"
+    volumes:
+      - fleetinv-data:/var/lib/fleetinv
+
+volumes:
+  fleetinv-data:

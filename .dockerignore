@@ -1,0 +1,12 @@
+target/
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+data/
+*.db
+*.pem
+*.key
+queue.key
+server.env
+.DS_Store
+*.swp

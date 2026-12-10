@@ -1,5 +1,36 @@
 # Install
 
+## Production: Docker Compose (recommended)
+
+Docker is the only requirement on the server. No Rust, no Node, no
+cargo on the host — the image builds the server and the web UI
+inside the container.
+
+```bash
+git clone https://github.com/PhishyBongwaters/fleetinv
+cd fleetinv
+cp server.env.example server.env   # 0600, set a real password + SANs
+chmod 600 server.env
+docker compose up -d --build
+```
+
+`server.env` needs two things before first run:
+
+- `FLEETINV_ADMIN_PASSWORD` — at least 16 characters. Required on
+  first run only; it creates the break-glass `admin` account. There
+  is no password reset in v1.
+- `FLEETINV_SERVER_SANS` — comma-separated DNS names and IPs the
+  server certificate must cover, the real hostname/IP clients use
+  (for example `fleetinv.example.com,10.0.0.5`). No hosts-file edits
+  on clients.
+
+Then open `https://<host>:8443/` and sign in as `admin`.
+
+Data (database, CA, certificates) lives in the `fleetinv-data`
+Docker volume. Back it up — see [Backup](#backup) below.
+
+## Manual build (no Docker)
+
 ## Requirements
 
 - Rust (stable) and Cargo
