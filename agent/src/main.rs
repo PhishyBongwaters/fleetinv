@@ -37,6 +37,12 @@ struct Args {
     /// rebuild: drop the new ca.pem on the host and pass --ca-file.
     #[arg(long, env = "FLEETINV_CA_FILE")]
     ca_file: Option<PathBuf>,
+    /// Collect the report, print it as pretty JSON to stdout, and
+    /// exit without contacting the server, enrolling, sending, or
+    /// queueing anything. No --server-url needed. Use it to validate
+    /// what the agent would send before a real run.
+    #[arg(long)]
+    dry_run: bool,
     /// Collect and send once (default). Kept explicit for service use.
     #[arg(long, default_value_t = true)]
     once: bool,
@@ -174,12 +180,6 @@ async fn send_report(client: &reqwest::Client, server_url: &str, payload: &[u8])
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    fs::create_dir_all(&args.data_dir).context("create data dir")?;
-    let config = load_config(&args)?;
-
-    if let Some(token) = &args.enroll {
-        return enroll(&config, token).await;
-    }
 
     // Collect. Fail-soft: collectors report "unknown" on error,
     // collection itself does not abort the run.
@@ -187,6 +187,24 @@ async fn main() -> Result<()> {
     let report = collect_windows::collect();
     #[cfg(not(target_os = "windows"))]
     let report = collect_linux::collect();
+
+    if args.dry_run {
+        // Validate locally: same secret scan as a real send, then
+        // the payload to stdout. No server, no queue, no data dir.
+        let pretty = serde_json::to_string_pretty(&report)?;
+        check_no_secrets(&pretty).map_err(|e| anyhow::anyhow!(e)).context("report failed the no-secrets check")?;
+        println!("{pretty}");
+        eprintln!("fleetinv-agent: dry run — {} software, {} patches; nothing sent, nothing queued",
+            report.software.len(), report.patches.len());
+        return Ok(());
+    }
+
+    fs::create_dir_all(&args.data_dir).context("create data dir")?;
+    let config = load_config(&args)?;
+
+    if let Some(token) = &args.enroll {
+        return enroll(&config, token).await;
+    }
 
     let json = serde_json::to_string(&report)?;
     check_no_secrets(&json).map_err(|e| anyhow::anyhow!(e)).context("report failed the no-secrets check — not sending")?;

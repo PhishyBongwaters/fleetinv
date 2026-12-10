@@ -8,6 +8,16 @@ or has an unsupported version. The shape is the
 are shortened to representative entries — a real report contains
 one entry per installed package / patch.
 
+Validate a host's payload locally before a real run, with no server
+contact and no `--server-url` needed:
+
+```bash
+fleetinv-agent --dry-run
+```
+
+It prints the same pretty JSON to stdout, after running the same
+no-secrets check a real send would run.
+
 ## Linux example
 
 ```json

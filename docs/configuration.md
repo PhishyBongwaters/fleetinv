@@ -22,6 +22,7 @@ To regenerate the server certificate, delete `server-cert.pem` and `server-key.p
 | `--data-dir` | `/var/lib/fleetinv-agent` | Directory for the client certificate and queue (the CA is embedded in the binary, not a file here) |
 | `--enroll <TOKEN>` | — | Enroll the host with a one-time token, then exit |
 | `--ca-file <PATH>` | — | Path to an external fleet CA certificate (PEM). Overrides the CA embedded in the binary. Also `FLEETINV_CA_FILE` env or `ca_file=` in `agent.conf`. Use it to renew the CA without rebuilding the agent: drop the new `ca.pem` on the host and pass `--ca-file`. Without it, the agent trusts its embedded CA. |
+| `--dry-run` | — | Collect the report, print it as pretty JSON to stdout, and exit without contacting the server, enrolling, sending, or queueing anything. No `--server-url` needed. The same no-secrets check as a real send runs first. |
 
 The agent also reads `server_url` from `<data-dir>/agent.conf`. See `deploy/agent.conf.example`.
 
