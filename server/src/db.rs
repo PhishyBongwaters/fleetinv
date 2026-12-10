@@ -159,8 +159,11 @@ impl Db {
 
     /// Store a report, replacing the host's previous software/patch rows
     /// for the *latest* view while keeping the report row for history.
-    /// Deduplication: one software row per (host, package_id, source)
-    /// per report; the latest report is the current inventory.
+    /// Rows are per installed package instance: a multi-arch package
+    /// appears twice under one (package_id, source) key (amd64 + i386),
+    /// so the key alone does not dedup — the §1 diff below compares
+    /// sorted version vectors per key. The latest report is the
+    /// current inventory.
     pub fn store_report(&self, report: &Report, cert_fingerprint: Option<&str>) -> Result<i64> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
@@ -187,31 +190,53 @@ impl Db {
         let report_id = tx.last_insert_rowid();
         // §1 Option B — snapshot + append-only event log. Before the
         // snapshot is replaced, read the host's current rows, then
-        // diff old vs new on (package_id, source) / (patch_id, source)
-        // and append one event row per change. Re-reporting an
-        // unchanged host appends zero events: "no change" is an
-        // answerable result, not a silent gap.
+        // diff old vs new and append one event row per change.
+        // Re-reporting an unchanged host appends zero events: "no
+        // change" is an answerable result, not a silent gap.
+        //
         // Identity note: source is part of the key — a flatpak→dpkg
         // transition for the same package is not a phantom version
         // change, and apt pending vs dpkg-log installed rows for the
         // same package are different rows with the same id.
         // Patches have no version field; the from/to slots carry the
         // patch status (installed / pending / unknown).
-        let mut old_sw: std::collections::BTreeMap<(String, String), Option<String>> = Default::default();
+        //
+        // Multiset note: the same (package_id, source) key can appear
+        // twice in one report — multi-arch dpkg rows (amd64 + i386)
+        // share a package_id, because the agent drops the arch column.
+        // The diff therefore compares SORTED VERSION VECTORS per key,
+        // not single versions: a key present twice with the same
+        // versions in both reports is unchanged, not "added" twice.
+        fn versions(v: &[Option<String>]) -> Option<String> {
+            if v.is_empty() { return None; }
+            Some(v.iter().map(|x| x.clone().unwrap_or_default()).collect::<Vec<_>>().join(", "))
+        }
+        let mut old_sw: std::collections::BTreeMap<(String, String), Vec<Option<String>>> = Default::default();
         {
             let mut stmt = tx.prepare("SELECT package_id, source, version FROM software WHERE host_id = ?1")?;
             let rows = stmt.query_map(params![host_id], |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
             )))?;
-            for row in rows { let (p, s, v) = row?; old_sw.insert((p, s), v); }
+            for row in rows { let (p, s, v) = row?; old_sw.entry((p, s)).or_default().push(v); }
         }
-        let mut old_pa: std::collections::BTreeMap<(String, String), Option<String>> = Default::default();
+        let mut old_pa: std::collections::BTreeMap<(String, String), Vec<Option<String>>> = Default::default();
         {
             let mut stmt = tx.prepare("SELECT patch_id, source, status FROM patches WHERE host_id = ?1")?;
             let rows = stmt.query_map(params![host_id], |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
             )))?;
-            for row in rows { let (p, s, v) = row?; old_pa.insert((p, s), v); }
+            for row in rows { let (p, s, v) = row?; old_pa.entry((p, s)).or_default().push(v); }
+        }
+        let mut new_sw: std::collections::BTreeMap<(String, String), Vec<Option<String>>> = Default::default();
+        for s in &report.software {
+            new_sw.entry((s.package_id.clone(), s.source.clone())).or_default().push(s.version.clone());
+        }
+        let mut new_pa: std::collections::BTreeMap<(String, String), Vec<Option<String>>> = Default::default();
+        for p in &report.patches {
+            new_pa.entry((p.id.clone(), p.source.clone())).or_default().push(p.status.clone());
+        }
+        for v in old_sw.values_mut().chain(old_pa.values_mut()).chain(new_sw.values_mut()).chain(new_pa.values_mut()) {
+            v.sort();
         }
         // Latest view: drop this host's old software/patch rows, insert new.
         tx.execute("DELETE FROM software WHERE host_id = ?1", params![host_id])?;
@@ -224,39 +249,43 @@ impl Db {
             tx.execute("INSERT INTO patches (report_id, host_id, patch_id, title, installed, installed_on, reboot_pending, source, status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![report_id, host_id, p.id, p.title, p.installed as i64, p.installed_on, p.reboot_pending as i64, p.source, p.status])?;
         }
-        for s in &report.software {
-            let key = (s.package_id.clone(), s.source.clone());
-            match old_sw.remove(&key) {
-                None => tx.execute(
+        let mut all_sw: std::collections::BTreeSet<(String, String)> = Default::default();
+        all_sw.extend(old_sw.keys().cloned());
+        all_sw.extend(new_sw.keys().cloned());
+        for (pkg, src) in all_sw {
+            let old = old_sw.get(&(pkg.clone(), src.clone()));
+            let new = new_sw.get(&(pkg.clone(), src.clone()));
+            match (old, new) {
+                (None, Some(n)) => tx.execute(
                     "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'added',NULL,?4,?5,?6)",
-                    params![host_id, s.package_id, s.source, s.version, now, report_id])?,
-                Some(old_v) if old_v != s.version => tx.execute(
+                    params![host_id, pkg, src, versions(n), now, report_id])?,
+                (Some(o), None) => tx.execute(
+                    "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
+                    params![host_id, pkg, src, versions(o), now, report_id])?,
+                (Some(o), Some(n)) if o != n => tx.execute(
                     "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'version_changed',?4,?5,?6,?7)",
-                    params![host_id, s.package_id, s.source, old_v, s.version, now, report_id])?,
-                Some(_) => 0,
+                    params![host_id, pkg, src, versions(o), versions(n), now, report_id])?,
+                _ => 0,
             };
         }
-        for ((pkg, src), v) in &old_sw {
-            tx.execute(
-                "INSERT INTO software_events (host_id, package_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
-                params![host_id, pkg, src, v, now, report_id])?;
-        }
-        for p in &report.patches {
-            let key = (p.id.clone(), p.source.clone());
-            match old_pa.remove(&key) {
-                None => tx.execute(
+        let mut all_pa: std::collections::BTreeSet<(String, String)> = Default::default();
+        all_pa.extend(old_pa.keys().cloned());
+        all_pa.extend(new_pa.keys().cloned());
+        for (pid, src) in all_pa {
+            let old = old_pa.get(&(pid.clone(), src.clone()));
+            let new = new_pa.get(&(pid.clone(), src.clone()));
+            match (old, new) {
+                (None, Some(n)) => tx.execute(
                     "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'added',NULL,?4,?5,?6)",
-                    params![host_id, p.id, p.source, p.status, now, report_id])?,
-                Some(old_v) if old_v != p.status => tx.execute(
+                    params![host_id, pid, src, versions(n), now, report_id])?,
+                (Some(o), None) => tx.execute(
+                    "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
+                    params![host_id, pid, src, versions(o), now, report_id])?,
+                (Some(o), Some(n)) if o != n => tx.execute(
                     "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'version_changed',?4,?5,?6,?7)",
-                    params![host_id, p.id, p.source, old_v, p.status, now, report_id])?,
-                Some(_) => 0,
+                    params![host_id, pid, src, versions(o), versions(n), now, report_id])?,
+                _ => 0,
             };
-        }
-        for ((pid, src), v) in &old_pa {
-            tx.execute(
-                "INSERT INTO patch_events (host_id, patch_id, source, event, from_version, to_version, at, report_id) VALUES (?1,?2,?3,'removed',?4,NULL,?5,?6)",
-                params![host_id, pid, src, v, now, report_id])?;
         }
         tx.commit()?;
         Ok(report_id)
@@ -381,6 +410,39 @@ mod tests {
         let ev = db.events_for_host("web01", 100);
         assert_eq!(ev.len(), 8);
         assert!(!ev.iter().any(|e| e.7 == 3));
+    }
+
+    #[test]
+    fn history_events_multiarch_duplicates() {
+        // Same (package_id, source) twice in one report (amd64 + i386):
+        // identical re-reports must produce zero events, and bumping
+        // ONE arch variant must produce exactly one version_changed.
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        let mut a = test_report(&[("curl", "8.14.1")], &[]);
+        a.software.push(SoftwareItem {
+            name_raw: "curl".into(), name_normalized: "curl".into(),
+            package_id: "curl".into(), version: Some("8.14.1".into()),
+            publisher: None, install_date: None, source: "dpkg".into(),
+        });
+        db.store_report(&a, None).unwrap();
+        db.store_report(&a, None).unwrap();
+        let ev = db.events_for_host("web01", 100);
+        assert_eq!(ev.len(), 1, "duplicate rows must not re-add: {ev:?}");
+        assert_eq!(ev[0].3, "added");
+
+        let mut b = test_report(&[("curl", "8.14.2")], &[]);
+        b.software.push(SoftwareItem {
+            name_raw: "curl".into(), name_normalized: "curl".into(),
+            package_id: "curl".into(), version: Some("8.14.1".into()),
+            publisher: None, install_date: None, source: "dpkg".into(),
+        });
+        db.store_report(&b, None).unwrap();
+        let ev = db.events_for_host("web01", 100);
+        assert_eq!(ev.len(), 2, "one arch bump = one event: {ev:?}");
+        let ch = ev.iter().find(|e| e.7 == 3).unwrap();
+        assert_eq!(ch.3, "version_changed");
+        assert_eq!(ch.4.as_deref(), Some("8.14.1, 8.14.1"));
+        assert_eq!(ch.5.as_deref(), Some("8.14.1, 8.14.2"));
     }
 
     #[test]
