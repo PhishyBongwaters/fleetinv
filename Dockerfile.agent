@@ -19,8 +19,7 @@
 # dist-agents/fleetinv-agent (Linux musl, statically linked).
 # Without ca.pem in the context the build fails at the COPY step —
 # build with the CA, or use --ca-file at runtime instead.
-# NOTE: this needs no BuildKit/buildx — it works with the legacy
-# Docker builder (docker buildx is not installed on 1070-d).
+# NOTE: this works with the legacy Docker builder — no buildx required.
 FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-mingw-w64-x86-64 musl-tools \

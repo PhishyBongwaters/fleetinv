@@ -1,23 +1,19 @@
-# fleetinv Windows live test — RUN ON GOD, BY ROB ONLY. NOT YET RUN.
-#
-# This is the first live Windows run of fleetinv-agent. It has only ever
-# been cross-compiled (x86_64-pc-windows-gnu) and exercised on
-# Windows-shaped test data — no Windows report has ever reached a server.
+# fleetinv Windows live test — first live run on a new Windows host.
 #
 # What it does (read-only inventory, nothing installed, nothing changed):
 #   1. Enrolls this host once with a one-time token (creates a client cert
 #      in the data dir, valid 90 days).
-#   2. Sends one inventory report to the fleetinv server on 1070-d.
+#   2. Sends one inventory report to the fleetinv server.
 #   3. Prints the software / patch counts it sent.
 #
 # Before running:
-#   - In the web UI (https://1070-d.tail8977ff.ts.net:8444/), Tokens tab,
+#   - In the web UI (https://<server>:8443/), Tokens tab,
 #     create a one-time token and copy it.
-#   - Copy fleetinv-agent.exe (with the fleet CA embedded) to
-#     C:\Users\Rob\Downloads\fleetinv-test\  (or any folder you choose).
+#   - Copy fleetinv-agent.exe (with the fleet CA embedded) to a folder
+#     of your choice.
 #
 # Run (PowerShell, as your normal user — NOT as admin):
-#   .\windows-live-test.ps1 -Token <TOKEN> -AgentPath C:\Users\Rob\Downloads\fleetinv-test\fleetinv-agent.exe
+#   .\windows-live-test.ps1 -Token <TOKEN> -AgentPath <path>\fleetinv-agent.exe -ServerUrl https://<server>:8443
 #
 # What to check after:
 #   - The script prints "report sent for <hostname> (<N> software, <M> patches".
@@ -29,7 +25,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Token,
     [string]$AgentPath = "$PSScriptRoot\fleetinv-agent.exe",
-    [string]$ServerUrl = "https://1070-d.tail8977ff.ts.net:8444",
+    [Parameter(Mandatory = $true)][string]$ServerUrl,
     [string]$DataDir = "C:\ProgramData\fleetinv-agent-test"
 )
 

@@ -2,8 +2,10 @@
 # Build fleetinv-agent with the fleet CA embedded in the binary.
 #
 # The CA is generated per-server at first run, so the agent must be
-# built per fleet. Run this on the server host (e.g. 1070-d), where
-# the CA lives, after every CA change.
+# built per fleet. Run this where the CA lives, after the server's
+# first run. Rebuilding with a new CA baked in is only needed if you
+# want the new CA as the default — for a CA renewal, --ca-file avoids
+# a rebuild entirely (see docs/configuration.md).
 #
 # Usage:
 #   ./deploy/build-embedded-agent.sh [ca.pem] [target]
@@ -11,13 +13,8 @@
 #   target defaults to x86_64-unknown-linux-musl (static binary);
 #          use "gnu" for the glibc build, or a full triple.
 #
-# Output:
-#   target/<triple>/release/fleetinv-agent   (musl)
-#   target/release/fleetinv-agent            (gnu)
-#
-# The embedded build needs the musl target + musl-tools:
-#   rustup target add x86_64-unknown-linux-musl
-#   sudo apt install musl-tools        # Debian/Ubuntu
+# For a container build of both agents (Windows + Linux, no Rust on
+# any host), see Dockerfile.agent and docs/install.md.
 set -eu
 
 CA="${1:-$HOME/fleetinv-data/ca.pem}"

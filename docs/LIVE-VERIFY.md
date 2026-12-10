@@ -1,4 +1,9 @@
 # fleetinv v1 — live verification log
+#
+# NOTE: this is a dated record of the 2026-12-09 verification run, not
+# a current guide. Test counts and the Windows live-test status in it
+# are as they stood then (14 tests passed at the time; the suite has
+# since grown, and the Windows agent has since been run live).
 
 Date: 2026-12-09, on this VM (`htch-runtime`, Ubuntu 24.04, x86_64).
 All commands run from `~/workspace/fleetinv/`. Test server only —

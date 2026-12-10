@@ -1,14 +1,13 @@
-# fleetinv-server — systemd USER unit (1070-d)
+# fleetinv-server — systemd USER unit
 # Copy to ~/.config/systemd/user/fleetinv-server.service, then:
 #   systemctl --user daemon-reload && systemctl --user enable --now fleetinv-server
 # The admin password and SANs are set via EnvironmentFile.
 # Create ~/fleetinv/server.env (0600) with:
 #   FLEETINV_ADMIN_PASSWORD=<at-least-16-chars, generated on the host>
-#   FLEETINV_SERVER_SANS=localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122
-#   FLEETINV_ADDR=0.0.0.0:8444
-# After the admin exists, the password env is ignored. Port 8444:
-# 8443 on 1070-d is taken by the certbot nginx/docker proxy.
-# Client URL: https://1070-d.tail8977ff.ts.net:8444 — no hosts edits.
+#   FLEETINV_SERVER_SANS=localhost,fleetinv,127.0.0.1,<your hostname/IP>
+#   FLEETINV_ADDR=0.0.0.0:8443
+# After the admin exists, the password env is ignored.
+# Client URL: https://<your hostname>:8443 — no hosts edits.
 [Unit]
 Description=fleetinv server (read-only software inventory)
 After=network-online.target

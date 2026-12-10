@@ -4,23 +4,28 @@ Do this once per host.
 
 ## 1. Get the agent
 
-On 1070-d:
+Build both agents in a container (no Rust on any host) — see
+[docs/install.md](install.md):
 
-- Linux agent: `~/fleetinv/target/x86_64-unknown-linux-musl/release/fleetinv-agent`
-- Windows agent: `~/fleetinv/target/x86_64-pc-windows-gnu/release/fleetinv-agent.exe`
+```bash
+docker build -f Dockerfile.agent -t fleetinv-agents .
+docker create --name fleetinv-agents-out fleetinv-agents
+docker cp fleetinv-agents-out:/fleetinv-agent.exe ./dist-agents/
+docker cp fleetinv-agents-out:/fleetinv-agent ./dist-agents/
+docker rm fleetinv-agents-out
+```
 
 Copy the agent binary to the host. That is the whole distribution:
 the fleet CA is embedded in the binary, so there is no `ca.pem` to
-copy and no second file to lose. If the fleet CA ever changes, the
-agent must be rebuilt — see `deploy/build-embedded-agent.sh`.
+copy and no second file to lose.
 
 ## 2. Create an enrollment token
 
-1. Open https://1070-d.tail8977ff.ts.net:8444/ and sign in as `admin`.
+1. Open `https://<server>:8443/` and sign in as `admin`.
 2. Open **Tokens**.
 3. Select **Create one-time token** and copy the token.
 
-Tokens are single-use and expire after 24 hours. Use one token per host.
+Tokens are single-use and expire after 24 hours by default (max 7 days). Use one token per host.
 
 ## 3. Enroll the host
 
@@ -29,14 +34,14 @@ Run once on the host, replacing `<TOKEN>` with the token from step 2.
 Linux:
 
 ```bash
-./fleetinv-agent --server-url https://1070-d.tail8977ff.ts.net:8444 \
+./fleetinv-agent --server-url https://<server>:8443 \
   --data-dir /var/lib/fleetinv-agent --enroll <TOKEN>
 ```
 
 Windows (PowerShell):
 
 ```powershell
-fleetinv-agent.exe --server-url https://1070-d.tail8977ff.ts.net:8444 `
+fleetinv-agent.exe --server-url https://<server>:8443 `
   --data-dir C:\ProgramData\fleetinv-agent --enroll <TOKEN>
 ```
 
@@ -49,20 +54,20 @@ Run the agent on the host without `--enroll`:
 Linux:
 
 ```bash
-./fleetinv-agent --server-url https://1070-d.tail8977ff.ts.net:8444 \
+./fleetinv-agent --server-url https://<server>:8443 \
   --data-dir /var/lib/fleetinv-agent
 ```
 
 Windows (PowerShell):
 
 ```powershell
-fleetinv-agent.exe --server-url https://1070-d.tail8977ff.ts.net:8444 `
+fleetinv-agent.exe --server-url https://<server>:8443 `
   --data-dir C:\ProgramData\fleetinv-agent
 ```
 
 ## 5. Verify
 
-Open https://1070-d.tail8977ff.ts.net:8444/ and open **Hosts**. The host should be listed with its software and pending patch counts.
+Open `https://<server>:8443/` and open **Hosts**. The host should be listed with its software and pending patch counts.
 
 ## CA renewal (no rebuild)
 

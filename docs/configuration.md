@@ -10,7 +10,7 @@
 | `FLEETINV_ADMIN_PASSWORD` | — | Break-glass admin password, required on first run only, minimum 16 characters |
 | `FLEETINV_SERVER_SANS` | `localhost,fleetinv,127.0.0.1` | Comma-separated DNS names and IP addresses for the server certificate |
 
-On 1070-d the server listens on `0.0.0.0:8444` with `FLEETINV_SERVER_SANS=localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122`.
+Set `FLEETINV_SERVER_SANS` to the real hostname/IP clients use (for example `fleetinv.example.com,10.0.0.5`) — the server certificate must cover it, so clients need no hosts-file edits.
 
 To regenerate the server certificate, delete `server-cert.pem` and `server-key.pem` from the data directory and restart the server.
 
@@ -18,7 +18,7 @@ To regenerate the server certificate, delete `server-cert.pem` and `server-key.p
 
 | Option | Default | Description |
 |---|---|---|
-| `--server-url` | — | Server URL, for example `https://1070-d.tail8977ff.ts.net:8444` |
+| `--server-url` | — | Server URL, for example `https://<server>:8443` |
 | `--data-dir` | `/var/lib/fleetinv-agent` | Directory for the client certificate and queue (the CA is embedded in the binary, not a file here) |
 | `--enroll <TOKEN>` | — | Enroll the host with a one-time token, then exit |
 | `--ca-file <PATH>` | — | Path to an external fleet CA certificate (PEM). Overrides the CA embedded in the binary. Also `FLEETINV_CA_FILE` env or `ca_file=` in `agent.conf`. Use it to renew the CA without rebuilding the agent: drop the new `ca.pem` on the host and pass `--ca-file`. Without it, the agent trusts its embedded CA. |

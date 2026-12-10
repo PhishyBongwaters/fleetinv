@@ -241,11 +241,11 @@ audit view, CSV export. Read-only except token management.
 
 Single server binary + static web assets (`web/dist`, served by the
 server — no separate web server), TLS termination in the server
-itself (rustls, private CA), systemd / Windows Service examples in
-`deploy/`, config file examples. 1070-d deployment: systemd user
-service, port 8444 (8443 is taken there by the certbot proxy),
-client URL `https://1070-d.tail8977ff.ts.net:8444`, SANs as in the
-cert-lifecycle note above — no hosts-file edits on any client.
+itself (rustls, private CA). Production deployment is Docker Compose
+(`docker-compose.yml`, `Dockerfile`); systemd unit examples are in
+`deploy/`, config file examples there too. No hosts-file edits on any
+client — the server certificate SANs must cover the real hostname/IP
+clients use.
 
 ## 14. Operations
 
@@ -307,10 +307,8 @@ Final tree — see §5 above.
   separately, never in repo or DB.
 - Server cert from the same CA, 2 years, SANs configurable via
   `--server-sans` / `FLEETINV_SERVER_SANS` (default localhost /
-  fleetinv / 127.0.0.1; 1070-d uses
-  `localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122`,
-  so clients use `https://1070-d.tail8977ff.ts.net:8444` with no
-  hosts-file edits). An existing server cert is reused as-is — a
+  fleetinv / 127.0.0.1; set it to the real hostname/IP clients use,
+  so clients need no hosts-file edits). An existing server cert is reused as-is — a
   changed SAN list takes effect only after deleting
   `server-cert.pem` + `server-key.pem` and restarting. Agents pin
   the CA, not the leaf.

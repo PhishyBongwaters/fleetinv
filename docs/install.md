@@ -63,7 +63,7 @@ Verify with `file target/x86_64-unknown-linux-musl/release/fleetinv-agent` — i
 ```bash
 FLEETINV_ADMIN_PASSWORD='<at-least-16-chars>' \
   ./target/release/fleetinv-server \
-  --data-dir ./data --addr 0.0.0.0:8444 --web-dir ./web/dist
+  --data-dir ./data --addr 0.0.0.0:8443 --web-dir ./web/dist
 ```
 
 The admin password is required on first run only, minimum 16 characters. It creates the break-glass `admin` account. There is no password reset in v1.
@@ -80,8 +80,8 @@ The agent binary carries the fleet CA, so build it on the server host after the 
 
 That builds a static musl binary (`target/x86_64-unknown-linux-musl/release/fleetinv-agent`)
 with the CA baked in. Distribution is the binary alone — no `ca.pem` to copy.
-Rebuild it whenever the fleet CA changes. A dev/test build without
-`FLEETINV_CA_PEM` falls back to reading `<data_dir>/ca.pem` at runtime.
+A dev/test build without `FLEETINV_CA_PEM` falls back to reading `<data_dir>/ca.pem` at runtime.
+Rebuilding with a new CA baked in is only needed if you want the new CA as the default — for a CA renewal, `--ca-file` avoids a rebuild entirely (see below).
 
 ### Agent builds in a container (no Rust on any host)
 
@@ -90,7 +90,7 @@ on Linux inside a container. No Windows build machine, no Rust
 installed anywhere except inside the container:
 
 ```bash
-cp ~/fleetinv-data/ca.pem ./ca.pem   # public CA cert, not the key
+cp <path to ca.pem> ./ca.pem   # public CA cert, not the key
 docker build -f Dockerfile.agent -t fleetinv-agents .
 docker create --name fleetinv-agents-out fleetinv-agents
 docker cp fleetinv-agents-out:/fleetinv-agent.exe ./dist-agents/
@@ -99,31 +99,30 @@ docker rm fleetinv-agents-out
 rm ./ca.pem
 ```
 
-Verified on 1070-d: the container-built Windows exe is a PE32+ binary
-with the CA embedded, the Linux agent is static-pie with the CA
-embedded, and the Linux agent reported 2046 software / 99 patches
-against the live server. This works with the legacy Docker builder —
-no buildx required.
+The container-built Windows exe is a PE32+ binary with the CA
+embedded, and the Linux agent is static-pie with the CA embedded.
+This works with the legacy Docker builder — no buildx required.
 
 For a CA renewal you do not need to rebuild at all: run the existing
 agent with `--ca-file <new ca.pem>` (see `docs/configuration.md`).
 
-## Run as a service
+## Run as a service (alternative to Docker Compose)
 
-On 1070-d the server runs as a systemd user service:
+The recommended deployment is Docker Compose (above). As an
+alternative, the server can run as a systemd service — the unit
+files are in `deploy/`:
 
-- App: `~/fleetinv`
-- Data: `~/fleetinv-data`
-- Unit: `~/.config/systemd/user/fleetinv-server.service`
-- Env file: `~/fleetinv/server.env` (0600), holding `FLEETINV_ADMIN_PASSWORD`, `FLEETINV_ADDR=0.0.0.0:8444`, and `FLEETINV_SERVER_SANS`
+- System unit: `deploy/fleetinv-server.service` (edit paths/user)
+- User unit: `deploy/fleetinv-server-user.service`
+
+Set the admin password and SANs in an env file (0600), for example
+`FLEETINV_ADDR=0.0.0.0:8443` and `FLEETINV_SERVER_SANS=<your host>`.
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now fleetinv-server
 systemctl --user status fleetinv-server
 ```
-
-The live server is at https://1070-d.tail8977ff.ts.net:8444/
 
 ## Backup
 
