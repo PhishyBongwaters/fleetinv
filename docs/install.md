@@ -83,6 +83,31 @@ with the CA baked in. Distribution is the binary alone — no `ca.pem` to copy.
 Rebuild it whenever the fleet CA changes. A dev/test build without
 `FLEETINV_CA_PEM` falls back to reading `<data_dir>/ca.pem` at runtime.
 
+### Agent builds in a container (no Rust on any host)
+
+Both agents — Windows exe and Linux musl binary — are cross-compiled
+on Linux inside a container. No Windows build machine, no Rust
+installed anywhere except inside the container:
+
+```bash
+cp ~/fleetinv-data/ca.pem ./ca.pem   # public CA cert, not the key
+docker build -f Dockerfile.agent -t fleetinv-agents .
+docker create --name fleetinv-agents-out fleetinv-agents
+docker cp fleetinv-agents-out:/fleetinv-agent.exe ./dist-agents/
+docker cp fleetinv-agents-out:/fleetinv-agent ./dist-agents/
+docker rm fleetinv-agents-out
+rm ./ca.pem
+```
+
+Verified on 1070-d: the container-built Windows exe is a PE32+ binary
+with the CA embedded, the Linux agent is static-pie with the CA
+embedded, and the Linux agent reported 2046 software / 99 patches
+against the live server. This works with the legacy Docker builder —
+no buildx required.
+
+For a CA renewal you do not need to rebuild at all: run the existing
+agent with `--ca-file <new ca.pem>` (see `docs/configuration.md`).
+
 ## Run as a service
 
 On 1070-d the server runs as a systemd user service:

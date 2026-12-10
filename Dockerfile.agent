@@ -1,0 +1,40 @@
+# fleetinv agent builds — in a container, no Rust on any host.
+# Cross-compiles BOTH agents on Linux: the Windows exe (MinGW) and
+# the static Linux musl binary. No Windows build machine, no Rust
+# installed on the machine running Docker.
+#
+# The fleet CA is baked in at build time. Copy ca.pem into the build
+# context first (it is the public CA cert, not the private key —
+# the key never leaves the server). Then:
+#
+#   cp /path/to/ca.pem ./ca.pem
+#   docker build -f Dockerfile.agent -t fleetinv-agents .
+#   docker create --name fleetinv-agents-out fleetinv-agents
+#   docker cp fleetinv-agents-out:/fleetinv-agent.exe ./dist-agents/
+#   docker cp fleetinv-agents-out:/fleetinv-agent ./dist-agents/
+#   docker rm fleetinv-agents-out
+#   rm ./ca.pem
+#
+# Output: dist-agents/fleetinv-agent.exe (Windows) and
+# dist-agents/fleetinv-agent (Linux musl, statically linked).
+# Without ca.pem in the context the build fails at the COPY step —
+# build with the CA, or use --ca-file at runtime instead.
+# NOTE: this needs no BuildKit/buildx — it works with the legacy
+# Docker builder (docker buildx is not installed on 1070-d).
+FROM rust:1-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc-mingw-w64-x86-64 musl-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY common ./common
+COPY server ./server
+COPY agent ./agent
+COPY ca.pem /tmp/ca.pem
+RUN FLEETINV_CA_PEM=/tmp/ca.pem cargo build --release -p fleetinv-agent --target x86_64-pc-windows-gnu \
+    && FLEETINV_CA_PEM=/tmp/ca.pem cargo build --release -p fleetinv-agent --target x86_64-unknown-linux-musl
+
+FROM debian:bookworm-slim AS output
+COPY --from=builder /src/target/x86_64-pc-windows-gnu/release/fleetinv-agent.exe /fleetinv-agent.exe
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/fleetinv-agent /fleetinv-agent

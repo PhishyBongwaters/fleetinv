@@ -5,6 +5,7 @@ web/tsconfig.tsbuildinfo
 data/
 *.db
 *.pem
+!ca.pem
 *.key
 queue.key
 server.env
