@@ -52,6 +52,7 @@ See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The 
 - [docs/install.md](docs/install.md) — install and run the server (Docker Compose, manual build, and building both agents in a container with `Dockerfile.agent`)
 - [docs/enroll.md](docs/enroll.md) — register a host
 - [docs/configuration.md](docs/configuration.md) — server and agent options
+- [docs/payloads.md](docs/payloads.md) — full Linux and Windows report payload examples, and how the agent acquires each part
 - [docs/troubleshooting.md](docs/troubleshooting.md) — common errors
 
 ## Development

@@ -227,8 +227,9 @@ Accepted for v1; per-admin accounts / SSO later.
 
 Versioned JSON (`version: 1`) with `host`, `os`, `software[]` and
 `patches[]` arrays, collector versions and per-source status, UTC
-timestamps. Example shape is the `fleetinv-common::Report` type
-(`common/src/lib.rs`). The server rejects a payload that fails the
+timestamps. Full Linux and Windows examples, with one line per part
+explaining how the agent acquires it, are in
+[docs/payloads.md](docs/payloads.md). The server rejects a payload that fails the
 secret scan or has an unsupported version.
 
 ## 12. Web UI
