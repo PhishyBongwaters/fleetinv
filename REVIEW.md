@@ -589,11 +589,14 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    actor and action (the request keeps its own answer, because the action it
    audits already happened), and the ingest stops with the read error, so
    `/api/v1/report` answers `500` instead of creating a row for a host that may
-   already exist. The helpers were then collapsed (one `db_error` for the 500
-   cause, one `query_rows`, no wrapper functions) and split by route: a route
-   with no admin session (`/enroll`, the admin login) answers a generic `500`
-   and logs the cause, so an anonymous caller cannot learn table names from the
-   reply; admin routes keep the cause. `/api/v1/report` joined that set: its
+   already exist. The helpers were then collapsed (one 500 arm inside
+   `db_fail!`, one `query_rows`, no wrapper functions) and split by route: a
+   route with no admin session (`/enroll`, the admin login) answers a generic
+   `500` and logs the cause, so an anonymous caller cannot learn table names
+   from the reply; admin routes keep the cause. The session lookup in
+   `require_admin` and the connection open were still sending
+   `database unavailable: <cause>` to a caller who is not logged in — a cookie
+   with any value in it reaches that code — and now follow the public rule too. `/api/v1/report` joined that set: its
    `store failed: <cause>` body went to any enrolled agent, and it now answers
    the same generic `500` with the cause in the server log. The certificate
    issuance on `/enroll` still sent `cert issuance failed: <cause>` to an

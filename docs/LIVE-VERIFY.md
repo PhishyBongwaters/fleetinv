@@ -908,12 +908,14 @@ after DROP TABLE hosts
 after DROP TABLE enrollment_tokens
   enroll                                   500  {"error":"server error, try again later"}
 after DROP TABLE sessions
-  GET /hosts with the cookie               500  {"error":"could not read the database: no such table: sessions"}
+  GET /hosts with the cookie               500  {"error":"server error, try again later"}
   GET /hosts with no cookie                401  {"error":"not logged in"}
 ```
 
 The last line matters: a request with no cookie still answers `401` before any
-database read, so the `500` above is the read and not the missing login. Test
+database read, so the `500` above is the read and not the missing login. The
+`sessions` failure is the public rule (see the last section): the session is
+not verified yet, so the table name is in the log and not the body. Test
 `a_failed_database_call_answers_500` covers the `db_row!` 500 arm without a
 server: no matching row is `200` with `null`, a missing table is `500`. The
 `enroll` line is the answer after the public-route rule below: the cause is now
@@ -1033,3 +1035,35 @@ VM has no way to make it fail through the HTTP route. Test
 `a_public_route_does_not_leak_the_database_error` feeds a `std::io::Error` with
 a path in it (`permission denied: /data/ca-key.pem`) and asserts the body holds
 the fixed message and no part of the path.
+
+### The session lookup before an admin route (2026-12-14)
+
+`require_admin` runs before every admin handler and reads the session row before
+any session is verified. A caller can reach that read with a made-up cookie, so
+its failures belong to the public rule, not the admin one: a broken session read
+answers the generic `500` and the table name goes to the log. It also covers a
+failed database open, which `db_conn!(state, public)` now reports the same way on
+`/enroll` and the admin login.
+
+Live check: a fresh data dir `/tmp/evgap`, `fleetinv-server` on
+`127.0.0.1:9491` (HTTPS only, so `curl -k`), one admin session:
+
+```
+login                                       200
+GET /hosts (admin session)                  200
+
+after DROP TABLE hosts
+  GET /hosts (admin session)                500  {"error":"could not read the database: no such table: hosts"}
+
+after DROP TABLE sessions
+  GET /hosts (admin session)                500  {"error":"server error, try again later"}
+  GET /hosts (cookie "made-up")             500  {"error":"server error, try again later"}
+  GET /hosts (no cookie)                    401  {"error":"not logged in"}
+```
+
+The log held `fleetinv-server: database read failed (public route): no such
+table: sessions` twice, once for the real cookie and once for the made-up one.
+An admin request that gets as far as a handler still shows the cause, as the
+`hosts` line above does. The failed database open could not be forced on a live
+server (SQLite creates the file again), so that arm rests on the code and not on
+a capture. The server was stopped after the check.
