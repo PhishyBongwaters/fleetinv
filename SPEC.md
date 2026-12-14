@@ -292,6 +292,8 @@ Versioned REST under `/api/v1`:
   either case, because that is the answer for a host with no changes),
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
+  A read that fails answers `500` with the cause; it is never sent as an
+  empty or short list, because that is the answer for "no rows".
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
 - `GET /api/v1/health` — no auth.
 

@@ -563,13 +563,17 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    has to open `agent.log` on the host to see why it is silent, and the whole
    path is unverified on Windows (§3). A host that was never installed and a
    host whose task fails still look the same in the UI.
-4. **The change-history endpoint hid its own errors — fixed.** `events_for_host`
-   unwrapped `prepare`/`query_map` and filtered out decode failures, and
-   `host_events` returned 200/empty for an unknown host, so "no changes",
-   "something broke" and "no such host" were the same response. It now returns
+4. **The change-history endpoint hid its own errors — fixed, and so do the
+   other read handlers now.** `events_for_host` unwrapped
+   `prepare`/`query_map` and filtered out decode failures, and `host_events`
+   returned 200/empty for an unknown host, so "no changes", "something broke"
+   and "no such host" were the same response. It now returns
    `Result<Option<Vec<row>>>`, so the handler answers `404` for a missing host
-   and `500` for a failed read; a live run shows both codes, and the two paths
-   have tests (`docs/LIVE-VERIFY.md`).
+   and `500` for a failed read (`docs/LIVE-VERIFY.md`). The other eight row
+   handlers did the same `.unwrap().filter_map(|r| r.ok())` and sent a shorter
+   or empty list on failure; they now share `query_rows`/`db_rows!` and answer
+   `500`. `latest_report_meta` also returned `None` for "no report" and for a
+   failed read, and now returns an error for the second case.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.
@@ -670,7 +674,9 @@ back to a deferred `conn.transaction()`, it fails with `database is locked`
 (exit 101); with the immediate transaction it passes.
 
 What the suite does *not* cover: there is no test for the `/events` or
-`host_detail` HTTP handlers, no test for retention (§4 has no code to test),
+`host_detail` HTTP handlers (the read helper and `events_for_host` are tested
+below the handler, and both were checked with a live server), no test for
+retention (§4 has no code to test),
 and no test for the collector status strings themselves — those were checked by
 running the agent with fake `snap`/`flatpak`/`dnf`/`apt` binaries on `PATH`
 (logged in `docs/LIVE-VERIFY.md`). Passing tests therefore do not contradict any

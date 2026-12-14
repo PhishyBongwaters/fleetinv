@@ -783,3 +783,43 @@ answers are `500`, `404` and `200` with `"events": []`. The tests
 `Err`) and `an_unknown_host_is_not_an_empty_history` (`None` versus
 `Some(vec![])`) cover the same split without a server. The server was stopped
 after the check.
+
+### The other read handlers, same rule (2026-12-14)
+
+The eight other handlers that list rows were still doing
+`.unwrap().filter_map(|r| r.ok())`, so a failed read or a row that did not
+decode was sent as a shorter list. They now go through one helper (`query_rows`
+and the `db_rows!` macro): a failed prepare, query or decode answers `500` with
+the cause. `host_detail` also reads `latest_report_meta`, which returned `None`
+for both "no report yet" and "the read broke"; it now returns
+`Result<Option<…>>` and the handler answers `500` for the error.
+
+Live check: a fresh data dir `/tmp/evread`, `fleetinv-server` on
+`127.0.0.1:9482`, admin session, one `hosts` row. Every endpoint answered `200`
+first, then each table was dropped under the running server with
+`DROP TABLE` and the same request was repeated:
+
+```
+baseline (nothing broken):
+/api/v1/hosts 200   /api/v1/hosts/quiet01 200   /api/v1/software?q=x 200
+/api/v1/patches 200 /api/v1/audit 200          /api/v1/export.csv 200
+/api/v1/admin/certs 200                        /api/v1/admin/tokens 200
+
+after DROP TABLE software:
+/api/v1/hosts 500        /api/v1/hosts/quiet01 500
+/api/v1/software?q=x 500 /api/v1/export.csv 500
+  body: {"error":"could not read the database: no such table: software"}
+
+after DROP TABLE patches:            /api/v1/patches 500
+after DROP TABLE audit_log:          /api/v1/audit 500
+after DROP TABLE client_certs:       /api/v1/admin/certs 500
+after DROP TABLE enrollment_tokens:  /api/v1/admin/tokens 500
+after DROP TABLE reports:            /api/v1/hosts/quiet01 500
+```
+
+The last one went through the `software` read first, which was already dropped,
+so it shows the same message. The `latest_report_meta` error path has no live
+capture of its own. Test `a_failed_row_read_is_an_error_not_an_empty_list`
+covers the helper: an empty table gives an empty list, a missing table gives an
+error, and a row that does not decode gives an error instead of one fewer row.
+The server was stopped after the check.
