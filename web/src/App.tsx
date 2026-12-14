@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import './index.css'
 
 type Host = { hostname: string; os_name: string; os_version: string; arch: string; first_seen: string; last_seen: string; software_count: number; patch_count: number; pending_patches: number }
 type Software = { hostname: string; name_raw: string; name_normalized: string; package_id: string; version?: string; publisher?: string; source: string }
@@ -15,12 +16,45 @@ function dayOffset(days: number) {
   return new Date(Date.now() + days * 864e5).toISOString().slice(0, 10)
 }
 
-// The API says `version_changed`; the table says "changed" and colours the row.
+// The API says `version_changed`; the table says "changed".
 function changeLabel(event: ChangeEvent['event']) {
   return event === 'version_changed' ? 'changed' : event
 }
-function changeColour(event: ChangeEvent['event']) {
-  return event === 'removed' ? 'darkred' : event === 'version_changed' ? '#8a5a00' : 'darkgreen'
+function changeBadge(event: ChangeEvent['event']) {
+  return event === 'removed' ? 'badge bad' : event === 'version_changed' ? 'badge warn' : 'badge ok'
+}
+
+// Patch severity at a glance: nothing pending is good, a handful is a
+// patch window away, a pile means the host is drifting.
+function pendingBadge(n: number) {
+  return n === 0 ? 'badge ok' : n <= 10 ? 'badge warn' : 'badge bad'
+}
+function pendingLabel(n: number) {
+  return n === 0 ? 'patched' : `${n} pending`
+}
+
+// A host that stopped reporting is the loudest signal on the page:
+// fresh under a day, stale under a week, silent past that.
+function seenState(lastSeen: string): 'ok' | 'warn' | 'bad' {
+  const age = Date.now() - Date.parse(lastSeen)
+  if (Number.isNaN(age) || age > 7 * 864e5) return 'bad'
+  return age > 36 * 36e5 ? 'warn' : 'ok'
+}
+function relativeTime(iso: string) {
+  const age = Date.now() - Date.parse(iso)
+  if (Number.isNaN(age)) return iso
+  const mins = Math.round(age / 6e4)
+  if (mins < 2) return 'just now'
+  if (mins < 60) return `${mins}m ago`
+  const hours = Math.round(mins / 60)
+  if (hours < 48) return `${hours}h ago`
+  return `${Math.round(hours / 24)}d ago`
+}
+
+function patchBadge(p: Patch) {
+  const s = p.status || (p.installed ? 'installed' : 'pending')
+  const cls = s === 'installed' ? 'badge ok' : s === 'pending' ? 'badge warn' : 'badge bad'
+  return <span className={cls}>{s}</span>
 }
 
 async function api(path: string, init?: RequestInit) {
@@ -133,174 +167,250 @@ export default function App() {
   }, [loggedIn, tab, fleet, historyTarget, historyChange])
 
   if (!loggedIn) {
-    return <main style={{ maxWidth: 420, margin: '80px auto', fontFamily: 'system-ui, sans-serif' }}>
-      <h1>fleetinv</h1>
-      <p>Read-only software + patch inventory. Sign in with the break-glass admin account.</p>
-      <form onSubmit={login}>
-        <p><label>Username<br /><input value={user} placeholder="admin" onChange={e => setUser(e.target.value)} /></label></p>
-        <p><label>Password<br /><input type="password" value={pass} onChange={e => setPass(e.target.value)} /></label></p>
-        {err && <p style={{ color: 'darkred' }}>{err}</p>}
-        <button type="submit">Sign in</button>
+    return <div className="login-wrap">
+      <form className="login-card" onSubmit={login}>
+        <div className="brand">fleetinv<span className="dot">.</span></div>
+        <p className="muted">Read-only software + patch inventory. Sign in with the break-glass admin account.</p>
+        <label>Username<input value={user} placeholder="admin" autoComplete="username" onChange={e => setUser(e.target.value)} /></label>
+        <label>Password<input type="password" value={pass} autoComplete="current-password" onChange={e => setPass(e.target.value)} /></label>
+        {err && <p className="error">{err}</p>}
+        <button className="btn primary" type="submit">Sign in</button>
+        <p className="faint" style={{ marginTop: 16 }}>Visibility only — this tool cannot install, remove or update anything.</p>
       </form>
-      <p style={{ color: '#666', fontSize: 13 }}>Visibility only — this tool cannot install, remove or update anything.</p>
-    </main>
+    </div>
   }
 
   const pendingTotal = hosts.reduce((n, h) => n + h.pending_patches, 0)
   const unknownPatches = patches.filter(p => p.status === 'unknown').length
+  const staleHosts = hosts.filter(h => seenState(h.last_seen) !== 'ok').length
+  const rebootHosts = new Set(patches.filter(p => p.reboot_pending).map(p => p.hostname)).size
 
-  return <main style={{ maxWidth: 1100, margin: '20px auto', fontFamily: 'system-ui, sans-serif', padding: '0 16px' }}>
-    <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-      <h1>fleetinv</h1>
-      <span>{hosts.length} host(s) · {pendingTotal} pending patch(es) · {unknownPatches} unknown · <a href="/api/v1/export.csv">CSV export</a> · <button onClick={async () => { await api('/api/v1/admin/logout', { method: 'POST' }); setLoggedIn(false) }}>Sign out</button></span>
+  return <main className="shell">
+    <header className="topbar">
+      <div className="brand">fleetinv<span className="dot">.</span></div>
+      <span className="muted">read-only patch + software inventory</span>
+      <span className="spacer" />
+      <a href="/api/v1/export.csv">CSV export</a>
+      <button className="btn small" onClick={loadAll}>Refresh</button>
+      <button className="btn small" onClick={async () => { await api('/api/v1/admin/logout', { method: 'POST' }); setLoggedIn(false) }}>Sign out</button>
     </header>
-    <nav style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+
+    <section className="stats">
+      <div className="stat"><div className="num">{hosts.length}</div><div className="lbl">Hosts reporting</div></div>
+      <div className={`stat ${pendingTotal === 0 ? 'ok' : pendingTotal <= 25 ? 'warn' : 'bad'}`}>
+        <div className="num">{pendingTotal}</div><div className="lbl">Pending patches</div>
+      </div>
+      <div className={`stat ${unknownPatches === 0 ? 'ok' : 'bad'}`}>
+        <div className="num">{unknownPatches}</div><div className="lbl">Unknown status</div>
+      </div>
+      <div className={`stat ${staleHosts === 0 ? 'ok' : 'warn'}`}>
+        <div className="num">{staleHosts}</div><div className="lbl">Stale hosts (&gt;36h)</div>
+      </div>
+      <div className={`stat ${rebootHosts === 0 ? 'ok' : 'warn'}`}>
+        <div className="num">{rebootHosts}</div><div className="lbl">Awaiting reboot</div>
+      </div>
+    </section>
+
+    <nav className="tabs">
       {(['hosts', 'history', 'software', 'patches', 'tokens', 'audit'] as const).map(t => (
-        <button key={t} onClick={() => setTab(t)} style={{ fontWeight: tab === t ? 'bold' : 'normal', textTransform: 'capitalize' }}>{t}</button>
+        <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>{t}</button>
       ))}
-      <button onClick={loadAll}>Refresh</button>
     </nav>
 
     {tab === 'hosts' && <>
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">Host</th><th align="left">OS</th><th align="left">Last seen</th><th>Software</th><th>Patches</th><th>Pending</th></tr></thead>
-        <tbody>{hosts.map(h => (
-          <tr key={h.hostname} onClick={() => setSelected(h.hostname)} style={{ cursor: 'pointer', background: selected === h.hostname ? '#eef' : undefined }}>
-            <td>{h.hostname}</td><td>{h.os_name} {h.os_version} ({h.arch})</td><td>{h.last_seen}</td>
-            <td align="center">{h.software_count}</td><td align="center">{h.patch_count}</td><td align="center">{h.pending_patches}</td>
-          </tr>))}
-        </tbody>
-      </table>
-      {hosts.length === 0 && <p>No hosts yet. Create an enrollment token (Tokens tab), copy it to a host, and run the agent with <code>--enroll</code>.</p>}
-      {selected && detail && <section>
-        <h2>{selected} <button onClick={() => { setHistoryHost(selected); setHistoryScope('host'); setTab('history') }}>Show history</button></h2>
-        <p style={{ color: '#555', fontSize: 13 }}>Agent version: {detail.agent_version || 'not reported'}</p>
+      {hosts.length === 0
+        ? <div className="panel"><p>No hosts yet. Create an enrollment token (Tokens tab), copy it to a host, and run the agent with <code>--enroll</code>.</p></div>
+        : <div className="hosts">{hosts.map(h => (
+          <button key={h.hostname} className={`host-card ${selected === h.hostname ? 'selected' : ''}`}
+            onClick={() => setSelected(selected === h.hostname ? null : h.hostname)}>
+            <div className="name">
+              <span className={`dot-status ${seenState(h.last_seen)}`} />
+              {h.hostname}
+              <span className="spacer" style={{ flex: 1 }} />
+              <span className={pendingBadge(h.pending_patches)}>{pendingLabel(h.pending_patches)}</span>
+            </div>
+            <div className="os" title={`${h.os_name} ${h.os_version} (${h.arch})`}>{h.os_name} {h.os_version} ({h.arch})</div>
+            <div className="meta">
+              <div><div className="v">{h.software_count}</div><div className="k">Software</div></div>
+              <div><div className="v">{h.patch_count}</div><div className="k">Patches</div></div>
+              <div><div className="v">{h.pending_patches}</div><div className="k">Pending</div></div>
+            </div>
+            <div className="seen">Last seen {relativeTime(h.last_seen)} <span className="faint">({h.last_seen})</span></div>
+          </button>))}
+        </div>}
+      {selected && detail && <section className="panel">
+        <h2>{selected}{' '}
+          <button className="btn small" onClick={() => { setHistoryHost(selected); setHistoryScope('host'); setTab('history') }}>Show history</button>
+        </h2>
+        <p className="muted">Agent version: {detail.agent_version || 'not reported'}</p>
         <h3>Collector status</h3>
-        <p style={{ color: '#555', fontSize: 13 }}>
+        <p className="muted">
           "ok (0 …)" means the source was checked and had nothing; "not installed" means the tool is not on the host;
           "unknown: …" is a failure, with its reason.
         </p>
         {Object.keys(detail.collectors || {}).length === 0
-          ? <p style={{ color: '#666', fontSize: 13 }}>No collector status for this host yet — it has not reported since the server was upgraded.</p>
-          : <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr><th align="left">Collector</th><th align="left">Status</th></tr></thead>
+          ? <p className="muted">No collector status for this host yet — it has not reported since the server was upgraded.</p>
+          : <div className="table-wrap"><table>
+              <thead><tr><th>Collector</th><th>Status</th></tr></thead>
               <tbody>{Object.entries(detail.collectors || {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => (
                 <tr key={k}>
-                  <td>{k}</td>
-                  <td style={{ color: v.startsWith('unknown') ? 'darkred' : undefined }}>{v}</td>
+                  <td className="mono">{k}</td>
+                  <td>{v.startsWith('unknown')
+                    ? <span className="badge bad">{v}</span>
+                    : v.startsWith('not installed')
+                      ? <span className="badge dim">{v}</span>
+                      : <span className="badge ok">{v}</span>}</td>
                 </tr>
               ))}</tbody>
-            </table>}
-        <h3>Software ({detail.software.length})</h3>
-        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-          <thead><tr><th align="left">Name</th><th align="left">Version</th><th align="left">Publisher</th><th align="left">Source</th></tr></thead>
-          <tbody>{detail.software.map((s, i) => <tr key={i}><td>{s.name_normalized}</td><td>{s.version || ''}</td><td>{s.publisher || ''}</td><td>{s.source}</td></tr>)}</tbody>
-        </table>
+            </table></div>}
         <h3>Patches ({detail.patches.length})</h3>
-        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-          <thead><tr><th align="left">ID</th><th align="left">Status</th><th align="left">Source</th><th>Reboot?</th></tr></thead>
-          <tbody>{detail.patches.map((p, i) => <tr key={i}><td>{p.id}</td><td>{p.status || (p.installed ? 'installed' : 'pending')}</td><td>{p.source}</td><td align="center">{p.reboot_pending ? 'yes' : ''}</td></tr>)}</tbody>
-        </table>
+        <div className="table-wrap"><table>
+          <thead><tr><th>ID</th><th>Title</th><th>Status</th><th>Source</th><th className="num">Reboot?</th></tr></thead>
+          <tbody>{detail.patches.map((p, i) => (
+            <tr key={i}>
+              <td className="mono">{p.id}</td><td>{p.title || ''}</td><td>{patchBadge(p)}</td>
+              <td><span className="badge dim">{p.source}</span></td>
+              <td className="num">{p.reboot_pending ? <span className="badge warn">reboot</span> : ''}</td>
+            </tr>))}</tbody>
+        </table></div>
+        <h3>Software ({detail.software.length})</h3>
+        <div className="table-wrap"><table>
+          <thead><tr><th>Name</th><th>Version</th><th>Publisher</th><th>Source</th></tr></thead>
+          <tbody>{detail.software.map((s, i) => (
+            <tr key={i}><td>{s.name_normalized}</td><td className="mono">{s.version || ''}</td><td>{s.publisher || ''}</td>
+            <td><span className="badge dim">{s.source}</span></td></tr>))}</tbody>
+        </table></div>
       </section>}
     </>}
 
     {tab === 'software' && <>
-      <p><input value={q} onChange={e => setQ(e.target.value)} placeholder="Search software across the fleet…" style={{ width: 320 }} /> <button onClick={searchSoftware}>Search</button></p>
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">Host</th><th align="left">Software</th><th align="left">Version</th><th align="left">Source</th></tr></thead>
-        <tbody>{software.map((s, i) => <tr key={i}><td>{s.hostname}</td><td>{s.name_normalized}</td><td>{s.version || ''}</td><td>{s.source}</td></tr>)}</tbody>
-      </table>
+      <div className="toolbar">
+        <input className="grow" value={q} onChange={e => setQ(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') searchSoftware() }}
+          placeholder="Search software across the fleet…" />
+        <button className="btn primary" onClick={searchSoftware}>Search</button>
+        {software.length > 0 && <span className="muted">{software.length} result(s)</span>}
+      </div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Host</th><th>Software</th><th>Version</th><th>Publisher</th><th>Source</th></tr></thead>
+        <tbody>{software.map((s, i) => (
+          <tr key={i}><td>{s.hostname}</td><td>{s.name_normalized}</td><td className="mono">{s.version || ''}</td>
+          <td>{s.publisher || ''}</td><td><span className="badge dim">{s.source}</span></td></tr>))}</tbody>
+      </table></div>
     </>}
 
     {tab === 'patches' && <>
-      <p><select value={patchFilter} onChange={e => setPatchFilter(e.target.value)}>
-        <option value="">All statuses</option><option value="pending">Pending</option><option value="installed">Installed</option><option value="unknown">Unknown</option>
-      </select> <button onClick={filterPatches}>Filter</button> — “unknown” means the agent could not determine status; it is never assumed patched.</p>
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">Host</th><th align="left">Patch</th><th align="left">Status</th><th align="left">Source</th><th>Reboot?</th></tr></thead>
-        <tbody>{patches.map((p, i) => <tr key={i}><td>{p.hostname}</td><td>{p.id} {p.title || ''}</td><td>{p.status || (p.installed ? 'installed' : 'pending')}</td><td>{p.source}</td><td align="center">{p.reboot_pending ? 'yes' : ''}</td></tr>)}</tbody>
-      </table>
+      <div className="toolbar">
+        <select value={patchFilter} onChange={e => setPatchFilter(e.target.value)}>
+          <option value="">All statuses</option><option value="pending">Pending</option>
+          <option value="installed">Installed</option><option value="unknown">Unknown</option>
+        </select>
+        <button className="btn primary" onClick={filterPatches}>Filter</button>
+        <span className="muted">“Unknown” means the agent could not determine status; it is never assumed patched.</span>
+      </div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Host</th><th>Patch</th><th>Status</th><th>Source</th><th className="num">Reboot?</th></tr></thead>
+        <tbody>{patches.map((p, i) => (
+          <tr key={i}><td>{p.hostname}</td><td className="mono">{p.id}{p.title ? <span style={{ fontFamily: 'inherit' }}> — {p.title}</span> : ''}</td>
+          <td>{patchBadge(p)}</td><td><span className="badge dim">{p.source}</span></td>
+          <td className="num">{p.reboot_pending ? <span className="badge warn">reboot</span> : ''}</td></tr>))}</tbody>
+      </table></div>
     </>}
 
     {tab === 'tokens' && <>
       <h2>Enrollment tokens</h2>
-      <p><input value={tokenLabel} onChange={e => setTokenLabel(e.target.value)} placeholder="Label, e.g. web01" /> <button onClick={createToken}>Create one-time token (24h)</button></p>
-      {newToken && <p><strong>Copy this token now — it is shown once:</strong> <code>{newToken}</code><br />On the host, run the agent binary (the fleet CA is embedded in it, nothing else to copy): <code>fleetinv-agent --server-url https://&lt;server&gt;:8443 --enroll {newToken}</code></p>}
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">Label</th><th align="left">Created</th><th align="left">Expires</th><th align="left">Used by</th><th></th></tr></thead>
-        <tbody>{tokens.map(t => <tr key={t.id}><td>{t.label}</td><td>{t.created_at}</td><td>{t.expires_at}</td><td>{t.used_by_hostname || (t.used_at ? 'yes' : '—')}</td><td><button onClick={() => revokeToken(t.id)}>Revoke</button></td></tr>)}</tbody>
-      </table>
+      <div className="toolbar">
+        <input className="grow" value={tokenLabel} onChange={e => setTokenLabel(e.target.value)} placeholder="Label, e.g. web01" />
+        <button className="btn primary" onClick={createToken}>Create one-time token (24h)</button>
+      </div>
+      {newToken && <div className="token-box">
+        <strong>Copy this token now — it is shown once:</strong> <code>{newToken}</code>
+        <p className="muted" style={{ marginBottom: 0 }}>On the host, run the agent binary — the fleet CA and server URL are embedded in it, nothing else to copy or configure:
+        {' '}<code>fleetinv-agent --enroll {newToken}</code></p>
+      </div>}
+      <div className="table-wrap"><table>
+        <thead><tr><th>Label</th><th>Created</th><th>Expires</th><th>Used by</th><th></th></tr></thead>
+        <tbody>{tokens.map(t => (
+          <tr key={t.id}><td>{t.label}</td><td className="mono">{t.created_at}</td><td className="mono">{t.expires_at}</td>
+          <td>{t.used_by_hostname ? <span className="badge info">{t.used_by_hostname}</span> : t.used_at ? 'yes' : <span className="badge ok">unused</span>}</td>
+          <td><button className="btn small danger" onClick={() => revokeToken(t.id)}>Revoke</button></td></tr>))}</tbody>
+      </table></div>
       <h2>Client certificates</h2>
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">Host</th><th align="left">Issued</th><th align="left">Expires (90d)</th><th align="left">Revoked</th><th></th></tr></thead>
-        <tbody>{certs.map(c => <tr key={c.fingerprint}><td>{c.hostname}</td><td>{c.issued_at}</td><td>{c.expires_at}</td><td>{c.revoked_at || '—'}</td><td>{!c.revoked_at && <button onClick={() => revokeCert(c.fingerprint)}>Revoke</button>}</td></tr>)}</tbody>
-      </table>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Host</th><th>Issued</th><th>Expires (90d)</th><th>Revoked</th><th></th></tr></thead>
+        <tbody>{certs.map(c => (
+          <tr key={c.fingerprint}><td>{c.hostname}</td><td className="mono">{c.issued_at}</td><td className="mono">{c.expires_at}</td>
+          <td>{c.revoked_at ? <span className="badge bad">{c.revoked_at}</span> : <span className="badge ok">active</span>}</td>
+          <td>{!c.revoked_at && <button className="btn small danger" onClick={() => revokeCert(c.fingerprint)}>Revoke</button>}</td></tr>))}</tbody>
+      </table></div>
     </>}
 
     {tab === 'history' && <>
       <h2>Change history</h2>
-      <p style={{ color: '#555', fontSize: 13 }}>
+      <p className="muted">
         One row per change between two reports: a package or patch added, removed or with a different version.
         A host that reported the same inventory twice has no new rows. Newest first: one host shows up to 200 rows,
         all hosts up to 500. "Download CSV" gives the same rows for the dates and filters above.
       </p>
       {hosts.length === 0 && !fleet
-        ? <p>No hosts yet. Enroll one (Tokens tab) and its events appear here after its second report.</p>
+        ? <div className="panel"><p>No hosts yet. Enroll one (Tokens tab) and its events appear here after its second report.</p></div>
         : <>
-          <p>
+          <div className="toolbar">
             <select aria-label="Scope" value={historyScope} onChange={e => setHistoryScope(e.target.value as 'host' | 'fleet')}>
               <option value="host">One host</option>
               <option value="fleet">All hosts</option>
-            </select>{' '}
+            </select>
             {fleet
               ? <>
-                <label>From <input type="date" value={historyFrom} onChange={e => setHistoryFrom(e.target.value)} /></label>{' '}
-                <label>To <input type="date" value={historyTo} onChange={e => setHistoryTo(e.target.value)} /></label>{' '}
+                <label className="muted">From <input type="date" value={historyFrom} onChange={e => setHistoryFrom(e.target.value)} /></label>
+                <label className="muted">To <input type="date" value={historyTo} onChange={e => setHistoryTo(e.target.value)} /></label>
                 <select aria-label="Change" value={historyChange} onChange={e => setHistoryChange(e.target.value)}>
                   <option value="">Any change</option>
                   <option value="added">Added</option>
                   <option value="removed">Removed</option>
                   <option value="version_changed">Changed version</option>
-                </select>{' '}
+                </select>
                 <input aria-label="Package or patch" value={historyName} placeholder="Package or patch contains…"
-                  onChange={e => setHistoryName(e.target.value)} />{' '}
+                  onChange={e => setHistoryName(e.target.value)} />
               </>
               : <select aria-label="Host" value={historyTarget} onChange={e => setHistoryHost(e.target.value)}>
                 {hosts.map(h => <option key={h.hostname} value={h.hostname}>{h.hostname}</option>)}
               </select>}
-            {' '}<button onClick={() => loadHistory()}>Refresh</button>
-            {fleet && <>{' '}<a href={`/api/v1/events.csv?${fleetParams}`}>Download CSV</a></>}
-            {history && history.length > 0 && <span style={{ color: '#666', fontSize: 13 }}>
-              {' '}— {history.length} event(s){fleet && history.length === 500 ? ' (first 500)' : ''}
+            <button className="btn primary" onClick={() => loadHistory()}>Refresh</button>
+            {fleet && <a className="btn" href={`/api/v1/events.csv?${fleetParams}`}>Download CSV</a>}
+            {history && history.length > 0 && <span className="muted">
+              {history.length} event(s){fleet && history.length === 500 ? ' (first 500)' : ''}
             </span>}
-          </p>
-          {historyErr ? <p style={{ color: 'darkred' }}>{historyErr}</p>
-            : history === null ? <p>Loading…</p>
-            : history.length === 0 ? <p>No change events {fleet ? 'in this range' : 'for this host yet'}.</p>
-            : <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{fleet && <th align="left">Host</th>}<th align="left">When</th><th align="left">Change</th><th align="left">Kind</th><th align="left">Package / patch</th><th align="left">From</th><th align="left">To</th><th align="left">Source</th></tr></thead>
+          </div>
+          {historyErr ? <p className="error">{historyErr}</p>
+            : history === null ? <p className="muted">Loading…</p>
+            : history.length === 0 ? <div className="panel"><p>No change events {fleet ? 'in this range' : 'for this host yet'}.</p></div>
+            : <div className="table-wrap"><table>
+              <thead><tr>{fleet && <th>Host</th>}<th>When</th><th>Change</th><th>Kind</th><th>Package / patch</th><th>From</th><th>To</th><th>Source</th></tr></thead>
               <tbody>{history.map(e => (
                 <tr key={`${e.at}-${e.hostname ?? ''}-${e.kind}-${e.id}-${e.source}`}>
                   {fleet && <td>{e.hostname}</td>}
-                  <td>{e.at}</td>
-                  <td style={{ color: changeColour(e.event) }}>{changeLabel(e.event)}</td>
-                  <td>{e.kind}</td>
+                  <td className="mono">{e.at}</td>
+                  <td><span className={changeBadge(e.event)}>{changeLabel(e.event)}</span></td>
+                  <td><span className="badge dim">{e.kind}</span></td>
                   <td>{e.id}</td>
-                  <td>{e.from_version || '—'}</td>
-                  <td>{e.to_version || '—'}</td>
-                  <td>{e.source}</td>
+                  <td className="mono">{e.from_version || '—'}</td>
+                  <td className="mono">{e.to_version || '—'}</td>
+                  <td><span className="badge dim">{e.source}</span></td>
                 </tr>))}</tbody>
-            </table>}
+            </table></div>}
         </>}
     </>}
 
     {tab === 'audit' && <>
       <h2>Audit log</h2>
-      <p>Every login, token action, enrollment and report is logged with actor, time and source IP. Note: v1 has one shared break-glass admin, so audit shows the account, not which person used it.</p>
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">When</th><th align="left">Actor</th><th align="left">Action</th><th align="left">Detail</th><th align="left">IP</th></tr></thead>
-        <tbody>{audit.map((a, i) => <tr key={i}><td>{a.at}</td><td>{a.actor}</td><td>{a.action}</td><td>{a.detail}</td><td>{a.source_ip}</td></tr>)}</tbody>
-      </table>
+      <p className="muted">Every login, token action, enrollment and report is logged with actor, time and source IP. Note: v1 has one shared break-glass admin, so audit shows the account, not which person used it.</p>
+      <div className="table-wrap"><table>
+        <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Detail</th><th>IP</th></tr></thead>
+        <tbody>{audit.map((a, i) => (
+          <tr key={i}><td className="mono">{a.at}</td><td>{a.actor}</td>
+          <td><span className="badge dim">{a.action}</span></td><td>{a.detail}</td><td className="mono">{a.source_ip}</td></tr>))}</tbody>
+      </table></div>
     </>}
   </main>
 }
