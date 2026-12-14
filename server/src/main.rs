@@ -13,7 +13,7 @@ mod db;
 use anyhow::{Context, Result};
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -30,10 +30,15 @@ use rustls::{pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}, RootCer
 use rustls::server::WebPkiClientVerifier;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::{BTreeMap, HashMap}, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio_rustls::server::TlsStream;
 use tower::Layer;
 use tower_http::add_extension::{AddExtension, AddExtensionLayer};
+
+/// Largest report body accepted on `/api/v1/report`. axum's default is 256 KB,
+/// which rejected a host with about 2000 packages (§5.2 measurement: a 3.2 MB
+/// report for 20000 packages got 413). 8 MiB holds about 50000 packages.
+const REPORT_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(name = "fleetinv-server", version)]
@@ -63,6 +68,15 @@ struct Args {
     /// Only enable this when a proxy you control sets the header.
     #[arg(long, env = "FLEETINV_TRUST_PROXY", default_value_t = false)]
     trust_proxy: bool,
+    /// Purge inventory history older than this many days: old reports, their
+    /// software/patch rows and both change-event tables. The newest report per
+    /// host is always kept. 0 keeps everything (§4).
+    #[arg(long, env = "FLEETINV_RETENTION_DAYS", default_value_t = 180)]
+    retention_days: i64,
+    /// Purge the audit log older than this many days. Separate from inventory
+    /// because the audit log is a compliance artefact. 0 keeps everything.
+    #[arg(long, env = "FLEETINV_AUDIT_RETENTION_DAYS", default_value_t = 365)]
+    audit_retention_days: i64,
 }
 
 #[derive(Clone)]
@@ -140,6 +154,21 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
+/// One request's database connection (§5.2). An open failure is a 500 from the
+/// handler, not a panic: the database file can disappear while the server runs.
+/// Use as `let conn = db_conn!(state);`.
+macro_rules! db_conn {
+    ($state:expr) => {
+        match $state.db.conn() {
+            Ok(c) => c,
+            Err(e) => return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("database unavailable: {e}"),
+            ),
+        }
+    };
+}
+
 async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     let token = headers.get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -149,8 +178,10 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, 
         }));
     let Some(token) = token else { return Err(err(StatusCode::UNAUTHORIZED, "not logged in")); };
     let hash = sha256_hex(&token);
+    let conn = state.db.conn().map_err(|e| {
+        err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database unavailable: {e}"))
+    })?;
     let row: Option<(String, String)> = {
-        let conn = state.db.0.lock().unwrap();
         conn.query_row(
             "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
             params![hash], |r| Ok((r.get(0)?, r.get(1)?))).ok()
@@ -176,7 +207,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let hash = sha256_hex(&req.token);
     let row: Option<(i64, String, String)> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         conn.query_row(
             "SELECT id, expires_at, used_at FROM enrollment_tokens WHERE token_hash = ?1",
             params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))).ok()
@@ -194,7 +225,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
         Ok(c) => c, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("cert issuance failed: {e}")),
     };
     {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let now = fleetinv_common::utc_now();
         let _ = conn.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
             params![now, hostname, id]);
@@ -265,7 +296,7 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
                Json(req): Json<LoginReq>) -> Response {
     let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let stored: Option<String> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         conn.query_row("SELECT password_hash FROM admins WHERE username = ?1",
             params![req.username], |r| r.get(0)).ok()
     };
@@ -281,7 +312,7 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
     let token = random_token();
     let expires = (chrono::Utc::now() + chrono::Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let _ = conn.execute("INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
             params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
     }
@@ -294,7 +325,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Ok(user) = require_admin(&state, &headers).await {
         if let Some(tok) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
             .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("fleetinv_session=").map(|s| s.to_string()))) {
-            let conn = state.db.0.lock().unwrap();
+            let conn = db_conn!(state);
             let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![sha256_hex(&tok)]);
             let _ = user;
         }
@@ -313,7 +344,7 @@ struct TokenRow { id: i64, label: String, created_at: String, expires_at: String
 async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<TokenRow> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare("SELECT id, label, created_at, expires_at, used_at, used_by_hostname FROM enrollment_tokens ORDER BY id DESC").unwrap();
         stmt.query_map([], |r| Ok(TokenRow { id: r.get(0)?, label: r.get(1)?, created_at: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by_hostname: r.get(5)? }))
             .unwrap().filter_map(|r| r.ok()).collect()
@@ -328,7 +359,7 @@ async fn create_token(State(state): State<AppState>, headers: HeaderMap, Json(re
     let expires = (chrono::Utc::now() + chrono::Duration::hours(req.expires_hours.max(1).min(24*7)))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let id: i64 = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         match conn.execute("INSERT INTO enrollment_tokens (token_hash, label, created_at, expires_at) VALUES (?1,?2,?3,?4)",
             params![sha256_hex(&token), req.label, now, expires]) {
             Ok(_) => conn.last_insert_rowid(),
@@ -342,7 +373,7 @@ async fn create_token(State(state): State<AppState>, headers: HeaderMap, Json(re
 
 async fn revoke_token(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
     let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
-    let conn = state.db.0.lock().unwrap();
+    let conn = db_conn!(state);
     let n = conn.execute("DELETE FROM enrollment_tokens WHERE id = ?1", params![id]).unwrap_or(0);
     drop(conn);
     state.db.audit(&user, "token_revoked", &format!("id={id}"), None);
@@ -352,7 +383,7 @@ async fn revoke_token(State(state): State<AppState>, headers: HeaderMap, Path(id
 async fn list_certs(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare("SELECT fingerprint_sha256, serial_hex, hostname, issued_at, expires_at, revoked_at, revoked_reason FROM client_certs ORDER BY issued_at DESC").unwrap();
         stmt.query_map([], |r| Ok(serde_json::json!({
             "fingerprint": r.get::<_, String>(0)?, "serial": r.get::<_, String>(1)?,
@@ -366,7 +397,7 @@ async fn list_certs(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 async fn revoke_cert(State(state): State<AppState>, headers: HeaderMap, Path(fp): Path<String>) -> Response {
     let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
-    let conn = state.db.0.lock().unwrap();
+    let conn = db_conn!(state);
     let n = conn.execute("UPDATE client_certs SET revoked_at = ?1, revoked_reason = 'revoked by admin' WHERE fingerprint_sha256 = ?2",
         params![fleetinv_common::utc_now(), fp]).unwrap_or(0);
     drop(conn);
@@ -377,7 +408,7 @@ async fn revoke_cert(State(state): State<AppState>, headers: HeaderMap, Path(fp)
 async fn list_hosts(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare(
             "SELECT h.hostname, h.os_name, h.os_version, h.arch, h.first_seen, h.last_seen,
                     (SELECT COUNT(*) FROM software s WHERE s.host_id = h.id) AS sw,
@@ -397,7 +428,7 @@ async fn list_hosts(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hostname): Path<String>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
-    let conn = state.db.0.lock().unwrap();
+    let conn = db_conn!(state);
     let host_id: Option<i64> = conn.query_row("SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
     let Some(host_id) = host_id else { return err(StatusCode::NOT_FOUND, "host not found"); };
     let software: Vec<serde_json::Value> = {
@@ -418,7 +449,24 @@ async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hos
             "status": r.get::<_, Option<String>>(6)?,
         }))).unwrap().filter_map(|r| r.ok()).collect()
     };
-    Json(serde_json::json!({ "hostname": hostname, "software": software, "patches": patches })).into_response()
+    // §2: the newest report's agent version and collector status map, so the
+    // admin can see "snap = ok (0 snaps)" vs "unknown: ..." without running
+    // --dry-run on the host. Empty for a host with no report yet.
+    let (agent_version, collectors) = match db::latest_report_meta(&conn, host_id) {
+        Some((agent_version, collectors_json, _)) => (
+            agent_version,
+            serde_json::from_str::<BTreeMap<String, String>>(&collectors_json)
+                .unwrap_or_default(),
+        ),
+        None => (String::new(), BTreeMap::new()),
+    };
+    Json(serde_json::json!({
+        "hostname": hostname,
+        "agent_version": agent_version,
+        "collectors": collectors,
+        "software": software,
+        "patches": patches,
+    })).into_response()
 }
 
 async fn host_events(State(state): State<AppState>, headers: HeaderMap,
@@ -439,7 +487,7 @@ async fn search_software(State(state): State<AppState>, headers: HeaderMap, Quer
     let term = q.get("q").cloned().unwrap_or_default();
     let like = format!("%{}%", term.to_lowercase());
     let rows: Vec<serde_json::Value> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare(
             "SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source
              FROM software s JOIN hosts h ON h.id = s.host_id
@@ -459,7 +507,7 @@ async fn list_patches(State(state): State<AppState>, headers: HeaderMap, Query(q
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let status = q.get("status").cloned();
     let rows: Vec<serde_json::Value> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut sql = "SELECT h.hostname, p.patch_id, p.title, p.installed, p.reboot_pending, p.source, p.status FROM patches p JOIN hosts h ON h.id = p.host_id".to_string();
         if status.is_some() { sql.push_str(" WHERE p.status = ?1"); }
         sql.push_str(" ORDER BY h.hostname, p.patch_id LIMIT 1000");
@@ -487,7 +535,7 @@ async fn list_patches(State(state): State<AppState>, headers: HeaderMap, Query(q
 async fn audit_view(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare("SELECT at, actor, action, detail, source_ip FROM audit_log ORDER BY id DESC LIMIT 200").unwrap();
         stmt.query_map([], |r| Ok(serde_json::json!({
             "at": r.get::<_, String>(0)?, "actor": r.get::<_, String>(1)?,
@@ -503,7 +551,7 @@ async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let mut out = String::from("hostname,name_raw,name_normalized,package_id,version,publisher,source\n");
     let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     {
-        let conn = state.db.0.lock().unwrap();
+        let conn = db_conn!(state);
         let mut stmt = conn.prepare("SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized").unwrap();
         let rows = stmt.query_map([], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
@@ -541,7 +589,7 @@ async fn serve_index(State(state): State<AppState>) -> Response {
 // ---- main ---------------------------------------------------------------
 fn ensure_admin(db: &Db, password: Option<String>) -> Result<()> {
     let count: i64 = {
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn()?;
         conn.query_row("SELECT COUNT(*) FROM admins", [], |r| r.get(0))?
     };
     if count > 0 { return Ok(()); }
@@ -556,11 +604,46 @@ fn ensure_admin(db: &Db, password: Option<String>) -> Result<()> {
     let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hash = Argon2::default().hash_password(pw.as_bytes(), &salt)
         .map_err(|e| anyhow::anyhow!("{e}"))?.to_string();
-    let conn = db.0.lock().unwrap();
+    let conn = db.conn()?;
     conn.execute("INSERT INTO admins (username, password_hash, created_at) VALUES ('admin', ?1, ?2)",
         params![hash, fleetinv_common::utc_now()])?;
     println!("fleetinv-server: break-glass admin 'admin' created. Keep this password safe — there is no password reset in v1.");
     Ok(())
+}
+
+/// RFC-3339 UTC timestamp `days` before now, in the same shape as
+/// `fleetinv_common::utc_now()`, so SQL string comparison works.
+fn cutoff(days: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// §4: purge old history on a timer, never on the request path. The first
+/// tick fires immediately, so a restarted server also trims once at startup.
+fn start_retention_task(db: Arc<Db>, report_days: i64, audit_days: i64) {
+    if report_days <= 0 && audit_days <= 0 {
+        println!("fleetinv-server: retention disabled — all history is kept");
+        return;
+    }
+    let show = |d: i64| if d > 0 { format!("{d} days") } else { "kept".to_string() };
+    println!("fleetinv-server: retention — inventory {}, audit log {}",
+        show(report_days), show(audit_days));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
+        loop {
+            ticker.tick().await;
+            let started = std::time::Instant::now();
+            let report_cutoff = (report_days > 0).then(|| cutoff(report_days));
+            let audit_cutoff = (audit_days > 0).then(|| cutoff(audit_days));
+            match db.purge_older_than(report_cutoff.as_deref(), audit_cutoff.as_deref()) {
+                Ok(s) => println!(
+                    "fleetinv-server: retention purge in {} ms: reports={} software={} patches={} software_events={} patch_events={} audit_log={}",
+                    started.elapsed().as_millis(), s.reports, s.software, s.patches,
+                    s.software_events, s.patch_events, s.audit_log),
+                Err(e) => eprintln!("fleetinv-server: retention purge failed: {e}"),
+            }
+        }
+    });
 }
 
 #[tokio::main]
@@ -579,13 +662,14 @@ async fn main() -> Result<()> {
         .context("parse --server-sans / FLEETINV_SERVER_SANS")?;
     let (server_cert_pem, server_key_pem) =
         ca::load_or_create_server_cert(&ca, &args.data_dir, &server_sans)?;
+    start_retention_task(db.clone(), args.retention_days, args.audit_retention_days);
 
     let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone(), trust_proxy: args.trust_proxy };
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/enroll", post(enroll))
-        .route("/api/v1/report", post(report))
+        .route("/api/v1/report", post(report).layer(DefaultBodyLimit::max(REPORT_BODY_LIMIT)))
         .route("/api/v1/admin/login", post(login))
         .route("/api/v1/admin/logout", post(logout))
         .route("/api/v1/admin/tokens", get(list_tokens).post(create_token))
