@@ -22,7 +22,7 @@ export default function App() {
   const [tab, setTab] = useState<'hosts' | 'software' | 'patches' | 'tokens' | 'audit'>('hosts')
   const [hosts, setHosts] = useState<Host[]>([])
   const [selected, setSelected] = useState<string | null>(null)
-  const [detail, setDetail] = useState<{ software: Software[]; patches: Patch[] } | null>(null)
+  const [detail, setDetail] = useState<{ agent_version?: string; collectors?: Record<string, string>; software: Software[]; patches: Patch[] } | null>(null)
   const [q, setQ] = useState('')
   const [software, setSoftware] = useState<Software[]>([])
   const [patchFilter, setPatchFilter] = useState('')
@@ -107,6 +107,23 @@ export default function App() {
       {hosts.length === 0 && <p>No hosts yet. Create an enrollment token (Tokens tab), copy it to a host, and run the agent with <code>--enroll</code>.</p>}
       {selected && detail && <section>
         <h2>{selected}</h2>
+        <p style={{ color: '#555', fontSize: 13 }}>Agent version: {detail.agent_version || 'not reported'}</p>
+        <h3>Collector status</h3>
+        <p style={{ color: '#555', fontSize: 13 }}>
+          "ok (0 …)" means the source was checked and had nothing; "not installed" means the tool is not on the host;
+          "unknown: …" is a failure, with its reason.
+        </p>
+        {Object.keys(detail.collectors || {}).length === 0
+          ? <p style={{ color: '#666', fontSize: 13 }}>No collector status for this host yet — it has not reported since the server was upgraded.</p>
+          : <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead><tr><th align="left">Collector</th><th align="left">Status</th></tr></thead>
+              <tbody>{Object.entries(detail.collectors || {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => (
+                <tr key={k}>
+                  <td>{k}</td>
+                  <td style={{ color: v.startsWith('unknown') ? 'darkred' : undefined }}>{v}</td>
+                </tr>
+              ))}</tbody>
+            </table>}
         <h3>Software ({detail.software.length})</h3>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr><th align="left">Name</th><th align="left">Version</th><th align="left">Publisher</th><th align="left">Source</th></tr></thead>
