@@ -606,17 +606,23 @@ async fn fleet_events_view(State(state): State<AppState>, headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let pick = |key: &str| q.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    // A timestamp that does not parse would make every string comparison wrong,
-    // so say so instead of returning a misleading empty list.
-    for key in ["from", "to"] {
+    // Both bounds are normalised to UTC with whole seconds before the query.
+    // The rows store `at` in that shape and the comparison is a string one, so
+    // `2026-12-08T02:00:00+02:00` must become `2026-12-08T00:00:00Z`; left as
+    // they are, an offset would shift the range. A timestamp that does not
+    // parse would also make every comparison wrong, so it is a 400.
+    let mut bounds: [Option<String>; 2] = [None, None];
+    for (i, key) in ["from", "to"].into_iter().enumerate() {
         if let Some(v) = pick(key) {
-            if chrono::DateTime::parse_from_rfc3339(&v).is_err() {
-                return err(StatusCode::BAD_REQUEST,
-                    &format!("{key} must be an RFC 3339 timestamp, e.g. 2026-12-01T00:00:00Z"));
-            }
+            bounds[i] = match utc_seconds(&v) {
+                Some(v) => Some(v),
+                None => return err(StatusCode::BAD_REQUEST,
+                    &format!("{key} must be an RFC 3339 timestamp, e.g. 2026-12-01T00:00:00Z")),
+            };
         }
     }
-    let (from, to, event) = (pick("from"), pick("to"), pick("event"));
+    let [from, to] = bounds;
+    let event = pick("event");
     let kind = pick("kind");
     if let Some(k) = &kind {
         if k != "software" && k != "patch" {
@@ -764,6 +770,17 @@ fn ensure_admin(db: &Db, password: Option<String>) -> Result<()> {
         params![hash, fleetinv_common::utc_now()])?;
     println!("fleetinv-server: break-glass admin 'admin' created. Keep this password safe — there is no password reset in v1.");
     Ok(())
+}
+
+/// Parse an RFC 3339 timestamp and write it back in UTC with whole seconds,
+/// the shape `fleetinv_common::utc_now()` writes into `at`. Only a normalised
+/// string compares as a time: `2026-12-08T02:00:00+02:00` is the instant
+/// `2026-12-08T00:00:00Z`. A fraction of a second is cut off, which is safe
+/// because every stored `at` has whole seconds. `None` means the value is not
+/// a timestamp.
+fn utc_seconds(value: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(value).ok()
+        .map(|t| t.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 /// RFC-3339 UTC timestamp `days` before now, in the same shape as
@@ -944,6 +961,27 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(!body.contains("ca-key"), "the body must not name a file: {body}");
         assert!(body.contains("server error"), "the body keeps a generic message: {body}");
+    }
+
+    #[test]
+    fn a_timestamp_with_an_offset_is_normalised_before_comparison() {
+        // A row keeps `at` as UTC with whole seconds, the shape `utc_now()` writes.
+        let at = "2026-12-08T00:00:00Z";
+        let raw = "2026-12-08T02:00:00+02:00"; // the same instant, two hours east
+
+        // Compared as raw strings the same instant looks later than the row, so
+        // the row would drop out of a `from` range: that was the bug.
+        assert!(raw > at, "raw strings do not compare as times");
+        assert!(utc_seconds(raw).unwrap() <= at.to_string());
+
+        // One instant, one string, whatever the offset or the fraction.
+        for value in [raw, "2026-12-07T22:00:00-02:00", "2026-12-08T00:00:00Z", "2026-12-08T00:00:00.750Z"] {
+            assert_eq!(utc_seconds(value).as_deref(), Some(at), "{value}");
+        }
+        // Values that are not timestamps stay out of the query.
+        assert_eq!(utc_seconds("2026-12-08"), None);
+        assert_eq!(utc_seconds("yesterday"), None);
+        assert_eq!(utc_seconds(""), None);
     }
 
     #[test]
