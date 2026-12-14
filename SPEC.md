@@ -295,7 +295,9 @@ Versioned REST under `/api/v1`:
   A read that fails answers `500` with the cause; it is never sent as an
   empty or short list, because that is the answer for "no rows". A write that
   fails answers `500` too; it is never sent as `"deleted": 0` or `"updated": 0`,
-  because that is the answer for "no such row". Enrollment marks the token used
+  because that is the answer for "no such row". A single-row lookup follows the
+  same rule: `500` when the read fails, and `401`/`404` only when the row really
+  is missing (enrollment token, admin session, host). Enrollment marks the token used
   and stores the cert row in one immediate transaction, so a failed write leaves
   the token usable; `POST /api/v1/enroll`, the admin login and the logout
   session write answer `500` with the cause when they fail.

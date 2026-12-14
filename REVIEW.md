@@ -579,7 +579,11 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    row"; they now answer `500` (`docs/LIVE-VERIFY.md`). Enrollment, login and
    logout still used `let _ = conn.execute(...)`; they now answer `500` too, and
    enrollment writes the token and the cert row in one immediate transaction, so
-   a failure leaves the token unused instead of burning it.
+   a failure leaves the token unused instead of burning it. Three lookups still
+   used `.ok()` and turned a broken read into `401` or `404` — the enrollment
+   token, the admin session and the host in `host_detail`; they now share
+   `query_one`/`db_row!` and answer `500`, while a missing row keeps its old
+   answer.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

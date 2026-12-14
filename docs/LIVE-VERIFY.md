@@ -883,3 +883,38 @@ because a dropped `sessions` table fails the session read first and logout
 then answers `200` to clear a cookie for a session that cannot exist. The
 successful paths answer the same as before. The server was stopped after the
 check.
+
+### The three single-row lookups, same rule (2026-12-14)
+
+The enrollment token lookup, the admin session lookup in `require_admin` and
+the host lookup in `host_detail` ended in `.ok()`, so a broken read came out as
+`401 "invalid enrollment token"`, `401 "session expired or invalid"` or
+`404 "host not found"` — the answers for a row that really is missing. They now
+share `query_one` and `db_row!` and answer `500` with the cause; a missing row
+keeps its old answer.
+
+Live check: a fresh data dir `/tmp/evread2`, `fleetinv-server` on
+`127.0.0.1:9485` (HTTPS only, so `curl -k`), one token, one `hosts` row:
+
+```
+login                                      200
+enroll with the token                      200
+GET /hosts/nosuchhost                      404  {"error":"host not found"}
+enroll with a made-up token                401  {"error":"invalid enrollment token"}
+GET /hosts                                200
+GET /hosts/quiet01                        200
+
+after DROP TABLE hosts
+  GET /hosts/quiet01                       500  {"error":"could not read the database: no such table: hosts"}
+after DROP TABLE enrollment_tokens
+  enroll                                   500  {"error":"could not read the database: no such table: enrollment_tokens"}
+after DROP TABLE sessions
+  GET /hosts with the cookie               500  {"error":"could not read the database: no such table: sessions"}
+  GET /hosts with no cookie                401  {"error":"not logged in"}
+```
+
+The last line matters: a request with no cookie still answers `401` before any
+database read, so the `500` above is the read and not the missing login. Test
+`a_failed_row_lookup_is_an_error_not_none` covers the helper without a server:
+no matching row is `None`, a missing table is `Err`, a row that does not decode
+is `Err`. The server was stopped after the check.
