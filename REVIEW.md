@@ -614,8 +614,10 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    then one row per change (added, removed, changed) with the from/to version,
    the source and the time, newest first, up to 200. All hosts: a from/to date
    range, the kind of change and a package or patch name filter, with the
-   hostname as the first column, up to 500 rows. A host in the detail panel has
-   a "Show history" button. The same fleet question works over `curl` with
+   hostname as the first column, up to 500 rows, and a "Download CSV" link that
+   builds the same query from the form, so the file says what the table says. A
+   host in the detail panel has a "Show history" button. The same fleet question
+   works over `curl` with
    `GET /api/v1/events?from=&to=&kind=&event=&q=`, which `Db::fleet_events`
    answers with one statement over the two event tables joined to `hosts`.
 6. **The report body limit rejected large hosts — fixed.** axum's default was

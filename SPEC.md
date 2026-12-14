@@ -300,6 +300,11 @@ Versioned REST under `/api/v1`:
   defaults to 200 with a maximum of 1000; a `from` or `to` that is not a
   timestamp, or an unknown `kind` or `event`, answers `400` with the reason,
   so a typo cannot be mistaken for "no changes"),
+  `GET /api/v1/events.csv?` with the same filters and the same rows as a
+  download (`hostname,at,event,kind,id,source,from_version,to_version`, every
+  field quoted, `Content-Disposition: attachment; filename="fleetinv-events.csv"`;
+  its `limit` defaults to 20000 and tops out at 100000, because it is a file to
+  share and not a page on a screen),
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
   A read that fails answers `500` with the cause; it is never sent as an
@@ -353,7 +358,8 @@ secret scan or has an unsupported version.
 ## 12. Web UI
 
 Dashboard, host list/detail, per-host and fleet-wide change history (a date
-range, the kind of change and a package name filter), fleet-wide software
+range, the kind of change, a package name filter and a CSV download of the
+same rows), fleet-wide software
 search, patch-status views, enrollment-token admin, client-cert list/revoke,
 audit view, CSV export. Read-only except token management.
 

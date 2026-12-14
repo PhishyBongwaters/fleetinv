@@ -1222,3 +1222,38 @@ limit=0                         one row (the clamp is 1)
 per-host /api/v1/hosts/web01/events?limit=2   2 rows, no hostname in the rows
 unknown host                    404
 ```
+
+### CSV download of the fleet change events (2026-12-14)
+
+The History tab could show a week of changes, but the table stops at 500 rows and
+a screenshot is not something to hand to someone else. `GET /api/v1/events.csv`
+now answers the same query as `GET /api/v1/events` — same filters, same rows,
+same order — as a download in the style of `/api/v1/export.csv`: every field
+quoted, doubled quotes inside, `text/csv` and
+`attachment; filename="fleetinv-events.csv"`. The two endpoints share
+`parse_event_query` and `csv_field`; only the limit differs, 20000 by default and
+100000 at most, so a week of a large fleet is not cut off without a word. The
+"Download CSV" link in the All-hosts controls builds its query from the form,
+so the file matches the table even before Refresh.
+
+Check: `cargo test -p fleetinv-server` => 26 passed, including
+`an_event_csv_field_is_quoted_and_escapes_quotes`. Live on `127.0.0.1:9493`:
+
+```
+GET /api/v1/events.csv?from=2026-12-08..&to=2026-12-14..
+  200, text/csv, attachment; filename="fleetinv-events.csv"
+  header + 6 rows, e.g. "web01","2026-12-14T10:00:05Z","version_changed","patch","curl","apt","8.14.1-2","8.14.2-1"
+  an empty from_version is "" (added), an empty to_version is "" (removed)
+event=removed                       1 data row (web01 openssl)
+q=NGINX                             1 data row (db01 nginx), so the name filter is case-insensitive
+from=nope                           400 with the reason
+no session cookie                   401 {"error":"not logged in"}
+GET /api/v1/export.csv              200, same header and rows as before
+```
+
+In the browser: sign in, History, "All hosts". The link reads
+`/api/v1/events.csv?from=2026-12-08T00%3A00%3A00Z&to=2026-12-14T23%3A59%3A59Z`;
+fetching it gives `text/csv` and the header plus 6 rows. Choosing "Removed"
+turns the link into `...&event=removed`, and its body is the header plus the one
+`openssl` row, matching the table, which showed one row. The server and the
+throwaway HTTP front were stopped after the check.
