@@ -582,15 +582,18 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    a failure leaves the token unused instead of burning it. Three lookups still
    used `.ok()` and turned a broken read into `401` or `404` — the enrollment
    token, the admin session and the host in `host_detail`; they now share
-   `query_one`/`db_row!` and answer `500`, while a missing row keeps its old
-   answer. Two database helpers still hid their errors: `Db::audit` dropped the
+   `db_row!` and answer `500`, while a missing row keeps its old answer. Two database helpers still hid their errors: `Db::audit` dropped the
    `INSERT` result, so a failed audit write vanished, and `store_report` looked
    the host up with `.ok()`, so a broken read meant "new host" inside the ingest
    transaction. The audit write now prints the cause to the server log with the
    actor and action (the request keeps its own answer, because the action it
    audits already happened), and the ingest stops with the read error, so
    `/api/v1/report` answers `500` instead of creating a row for a host that may
-   already exist.
+   already exist. The helpers were then collapsed (one `db_error` for the 500
+   cause, one `query_rows`, no wrapper functions) and split by route: a route
+   with no admin session (`/enroll`, the admin login) answers a generic `500`
+   and logs the cause, so an anonymous caller cannot learn table names from the
+   reply; admin routes keep the cause.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.
@@ -691,8 +694,10 @@ back to a deferred `conn.transaction()`, it fails with `database is locked`
 (exit 101); with the immediate transaction it passes.
 
 What the suite does *not* cover: there is no test for the `/events` or
-`host_detail` HTTP handlers (the read helper and `events_for_host` are tested
-below the handler, and both were checked with a live server), no test for
+`host_detail` HTTP handlers (the row helpers, the 500 arm of `db_rows!`,
+`db_row!` and `db_write!` (`a_failed_database_call_answers_500`) and
+`events_for_host` are tested below the handler, and all were checked with a live
+server), no test for
 retention (§4 has no code to test),
 and no test for the collector status strings themselves — those were checked by
 running the agent with fake `snap`/`flatpak`/`dnf`/`apt` binaries on `PATH`

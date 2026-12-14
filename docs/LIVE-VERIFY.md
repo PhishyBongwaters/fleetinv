@@ -828,9 +828,9 @@ The server was stopped after the check.
 
 `revoke_token` and `revoke_cert` ended in `.unwrap_or(0)`, so a failed write
 went out as `200` with `"deleted": 0` / `"updated": 0` — the same body as "no
-such token or cert". They now go through `execute_write` and the `db_write!`
-macro and answer `500` with the cause; a write that changes no row is still
-`200` with `0`, because that is the truth.
+such token or cert". They now go through the `db_write!` macro and answer `500`
+with the cause; a write that changes no row is still `200` with `0`, because
+that is the truth.
 
 Live check: a fresh data dir `/tmp/evwrite`, `fleetinv-server` on
 `127.0.0.1:9483` (HTTPS only, so `curl -k`), admin session, one enrollment
@@ -849,10 +849,9 @@ after DROP TABLE client_certs
 ```
 
 A failed write returns before the audit call, so no `token_revoked` or
-`cert_revoked` row is written for it. Test
-`a_failed_write_is_an_error_not_zero_rows` covers the helper without a server:
-a delete that matches nothing is `Ok(0)`, a missing table is `Err`. The server
-was stopped after the check.
+`cert_revoked` row is written for it. Test `a_failed_database_call_answers_500`
+covers the `db_write!` 500 arm without a server: a delete that changes nothing
+is `200`, a missing table is `500`. The server was stopped after the check.
 
 ### Enroll and login/logout writes, same rule (2026-12-14)
 
@@ -890,8 +889,8 @@ The enrollment token lookup, the admin session lookup in `require_admin` and
 the host lookup in `host_detail` ended in `.ok()`, so a broken read came out as
 `401 "invalid enrollment token"`, `401 "session expired or invalid"` or
 `404 "host not found"` — the answers for a row that really is missing. They now
-share `query_one` and `db_row!` and answer `500` with the cause; a missing row
-keeps its old answer.
+share the `db_row!` macro and answer `500` with the cause; a missing row keeps
+its old answer.
 
 Live check: a fresh data dir `/tmp/evread2`, `fleetinv-server` on
 `127.0.0.1:9485` (HTTPS only, so `curl -k`), one token, one `hosts` row:
@@ -907,7 +906,7 @@ GET /hosts/quiet01                        200
 after DROP TABLE hosts
   GET /hosts/quiet01                       500  {"error":"could not read the database: no such table: hosts"}
 after DROP TABLE enrollment_tokens
-  enroll                                   500  {"error":"could not read the database: no such table: enrollment_tokens"}
+  enroll                                   500  {"error":"server error, try again later"}
 after DROP TABLE sessions
   GET /hosts with the cookie               500  {"error":"could not read the database: no such table: sessions"}
   GET /hosts with no cookie                401  {"error":"not logged in"}
@@ -915,9 +914,10 @@ after DROP TABLE sessions
 
 The last line matters: a request with no cookie still answers `401` before any
 database read, so the `500` above is the read and not the missing login. Test
-`a_failed_row_lookup_is_an_error_not_none` covers the helper without a server:
-no matching row is `None`, a missing table is `Err`, a row that does not decode
-is `Err`. The server was stopped after the check.
+`a_failed_database_call_answers_500` covers the `db_row!` 500 arm without a
+server: no matching row is `200` with `null`, a missing table is `500`. The
+`enroll` line is the answer after the public-route rule below: the cause is now
+in the server log, not in the body. The server was stopped after the check.
 
 ### The audit write and the ingest host read (2026-12-14)
 
@@ -949,3 +949,41 @@ change rests on the error now coming from the read: the unit tests
 `a_failed_audit_write_is_an_error_not_a_dropped_row` and
 `a_failed_host_read_is_an_error_not_a_new_host` cover both without a server.
 The server was stopped after the check.
+
+### Public routes get a generic 500 (2026-12-14)
+
+`/api/v1/enroll` has no admin session, and the token lookup there now answers
+`500` on a failed read. With the detailed cause in the body, any anonymous
+caller could read table names from a broken database. The reply is now one
+fixed message, `server error, try again later`, and the cause goes to the
+server log. The admin login does the same for its session write. Admin routes
+keep the cause, because the caller already has a session.
+
+Live check: a fresh data dir `/tmp/evpublic`, `fleetinv-server` on
+`127.0.0.1:9489` (HTTPS only, so `curl -k`), one admin session and one token:
+
+```
+login                                 200
+GET /hosts (admin)                    200
+enroll                                200
+
+after DROP TABLE enrollment_tokens
+  enroll                              500  {"error":"server error, try again later"}
+
+after DROP TABLE hosts
+  GET /hosts (admin)                  500  {"error":"could not read the database: no such table: hosts"}
+
+after DROP TABLE sessions
+  login                               500  {"error":"server error, try again later"}
+```
+
+The server log had both causes:
+
+```
+fleetinv-server: database read failed (public route): no such table: enrollment_tokens
+fleetinv-server: database write failed (public route): no such table: sessions
+```
+
+Test `a_public_route_does_not_leak_the_database_error` checks the response body
+of the public 500: it holds the fixed message and not the table name from the
+error. The server was stopped after the check.
