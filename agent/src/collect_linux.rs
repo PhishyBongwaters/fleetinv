@@ -14,6 +14,84 @@ fn read_file(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// `ok (n packages)` for a package-list query that answered, including a valid
+/// empty answer. The count keeps "ran and found nothing" distinct from "not
+/// installed" and from "the query failed".
+fn ok_count(n: usize) -> String {
+    format!("ok ({n} package{})", if n == 1 { "" } else { "s" })
+}
+
+/// Run a read-only query and record its collector status (§2), so "not
+/// installed" and "the query failed" are never the same answer. Returns the
+/// command's stdout on success; the caller then adds its own "ok (n …)" value,
+/// which keeps a real "zero results" result visible.
+fn collect_with_status(
+    report: &mut Report, key: &str, cmd: &str, args: &[&str], label: &str,
+) -> Option<String> {
+    match Command::new(cmd).args(args).output() {
+        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).to_string()),
+        Ok(o) => {
+            let why = o.status.code().map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| "killed by signal".into());
+            report.collectors.insert(key.into(), format!("unknown: {label} failed ({why})"));
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            report.collectors.insert(key.into(), "not installed".into());
+            None
+        }
+        Err(e) => {
+            report.collectors.insert(key.into(), format!("unknown: {e}"));
+            None
+        }
+    }
+}
+
+/// Character position of each word in the `snap list` header. snap pads every
+/// column to the width of its longest cell, so the same positions hold for
+/// every row below the header.
+fn column_starts(header: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut in_word = false;
+    for (i, ch) in header.chars().enumerate() {
+        if ch == ' ' {
+            in_word = false;
+        } else if !in_word {
+            starts.push(i);
+            in_word = true;
+        }
+    }
+    starts
+}
+
+/// Parse `snap list`. `publisher` is the `Publisher` column, cut at the header
+/// positions, so `Rev` can never take its place and a name with a space stays
+/// whole. A header of another shape (an older snapd) leaves `publisher`
+/// unknown instead of guessing. `-` (a snap from a local file) means none.
+fn parse_snap_list(text: &str) -> Vec<SoftwareItem> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header) = lines.next() else { return Vec::new() };
+    let starts = column_starts(header);
+    // The Publisher column runs from the fifth header word to the sixth (Notes).
+    let publisher_column = (starts.len() == 6).then(|| (starts[4], starts[5]));
+    let mut items = Vec::new();
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        let (Some(raw), Some(version)) = (fields.next(), fields.next()) else { continue };
+        let publisher = publisher_column
+            .map(|(from, to)| line.chars().skip(from).take(to - from).collect::<String>())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p != "-");
+        items.push(SoftwareItem {
+            name_raw: raw.to_string(), name_normalized: normalize_name(raw),
+            package_id: normalize_package_id(raw, true),
+            version: Some(version.to_string()),
+            publisher, install_date: None, source: "snap".to_string(),
+        });
+    }
+    items
+}
+
 pub fn hostname() -> String {
     read_file("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
@@ -45,33 +123,33 @@ pub fn collect() -> Report {
     let mut report = Report::new(host, os);
 
     // --- installed software: dpkg first, rpm as fallback ---
-    let mut software_found = false;
-    if let Some(out) = run("dpkg-query", &["-W", "-f=${Package}\t${Version}\t${Architecture}\n"]) {
+    // Each tool records its own status (§2), so `ok (0 packages)` (ran, found
+    // nothing) is distinct from `not installed` and from a failed query. A
+    // valid answer ends the chain even when it is empty, and a key is always
+    // present for each tool that was tried — so no summary key is needed.
+    if let Some(out) = collect_with_status(&mut report, "dpkg", "dpkg-query",
+        &["-W", "-f=${Package}\t${Version}\t${Architecture}\n"], "dpkg-query")
+    {
         let items = parse_dpkg_query(&out);
-        if !items.is_empty() {
-            report.collectors.insert("dpkg".into(), "ok".into());
-            report.software.extend(items);
-            software_found = true;
-        }
-    }
-    if !software_found {
-        if let Some(out) = run("rpm", &["-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]) {
-            let items = parse_rpm_query(&out);
-            if !items.is_empty() {
-                report.collectors.insert("rpm".into(), "ok".into());
-                report.software.extend(items);
-                software_found = true;
-            }
-        }
-    }
-    if !software_found {
-        report.collectors.insert("dpkg/rpm".into(), "unknown: no dpkg or rpm query succeeded".into());
+        report.collectors.insert("dpkg".into(), ok_count(items.len()));
+        report.software.extend(items);
+    } else if let Some(out) = collect_with_status(&mut report, "rpm", "rpm",
+        &["-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"], "rpm")
+    {
+        let items = parse_rpm_query(&out);
+        report.collectors.insert("rpm".into(), ok_count(items.len()));
+        report.software.extend(items);
     }
 
     // --- optional sources: flatpak, snap (v1 includes both; spec open item
     // resolved: snap ships in v1.0 because the payload already supports
     // optional sources and the collectors are read-only) ---
-    if let Some(out) = run("flatpak", &["list", "--app", "--columns=application,version"]) {
+    // Both optional sources record a status in every case (§2): "ok (0 apps)"
+    // / "ok (0 snaps)" is a real result, "not installed" means the binary is
+    // absent, "unknown: …" means the query failed.
+    if let Some(out) = collect_with_status(&mut report, "flatpak", "flatpak",
+        &["list", "--app", "--columns=application,version"], "flatpak list")
+    {
         let mut n = 0;
         for line in out.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
@@ -87,27 +165,20 @@ pub fn collect() -> Report {
         }
         report.collectors.insert("flatpak".into(), format!("ok ({n} apps)"));
     }
-    if let Some(out) = run("snap", &["list"]) {
-        let mut n = 0;
-        for line in out.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 { continue; }
-            let raw = parts[0];
-            report.software.push(SoftwareItem {
-                name_raw: raw.to_string(), name_normalized: normalize_name(raw),
-                package_id: normalize_package_id(raw, true),
-                version: Some(parts[1].to_string()),
-                publisher: parts.get(2).map(|s| s.to_string()), install_date: None,
-                source: "snap".to_string(),
-            });
-            n += 1;
-        }
-        if n > 0 { report.collectors.insert("snap".into(), format!("ok ({n} snaps)")); }
+    if let Some(out) = collect_with_status(&mut report, "snap", "snap", &["list"], "snap list") {
+        let items = parse_snap_list(&out);
+        report.collectors.insert("snap".into(), format!("ok ({} snaps)", items.len()));
+        report.software.extend(items);
     }
 
     // --- patch status: pending updates, check-only, never assume patched ---
     let mut patch_checked = false;
-    if let Some(out) = run("apt", &["list", "--upgradable"]) {
+    // apt records its own status like the other collectors (§2): a failed
+    // query keeps its reason in the payload, and a host without apt says so
+    // instead of leaving a gap that reads as "nothing to report".
+    if let Some(out) = collect_with_status(&mut report, "apt", "apt",
+        &["list", "--upgradable"], "apt list")
+    {
         let pending = parse_apt_upgradable(&out);
         for (pkg, ver) in pending {
             report.patches.push(PatchItem {
@@ -121,19 +192,38 @@ pub fn collect() -> Report {
     }
     if !patch_checked {
         // dnf check-update exits 100 when updates are available, 0 when none.
-        if let Ok(output) = Command::new("dnf").args(["check-update", "--quiet"]).output() {
-            let text = String::from_utf8_lossy(&output.stdout).to_string();
-            let mut n = 0;
-            for line in text.lines() {
-                if line.trim().is_empty() || line.starts_with("Last metadata") { continue; }
-                let pkg = line.split_whitespace().next().unwrap_or("");
-                if !pkg.is_empty() {
-                    report.patches.push(PatchItem { id: pkg.to_string(), title: None, installed: false, installed_on: None, reboot_pending: false, source: "dnf".into(), status: Some("pending".into()) });
-                    n += 1;
+        // Any other exit is a failure (repo error, lock held, network), so it
+        // must not be read as "ok" (§2). On failure patch_checked stays false
+        // and the explicit unknown sentinel below is reported instead.
+        // A missing dnf also says so, for the same reason as apt above.
+        match Command::new("dnf").args(["check-update", "--quiet"]).output() {
+            Ok(output) => match output.status.code() {
+                Some(0) | Some(100) => {
+                    let text = String::from_utf8_lossy(&output.stdout).to_string();
+                    let mut n = 0;
+                    for line in text.lines() {
+                        if line.trim().is_empty() || line.starts_with("Last metadata") { continue; }
+                        let pkg = line.split_whitespace().next().unwrap_or("");
+                        if !pkg.is_empty() {
+                            report.patches.push(PatchItem { id: pkg.to_string(), title: None, installed: false, installed_on: None, reboot_pending: false, source: "dnf".into(), status: Some("pending".into()) });
+                            n += 1;
+                        }
+                    }
+                    report.collectors.insert("dnf".into(), format!("ok ({n} pending)"));
+                    patch_checked = true;
                 }
+                code => {
+                    report.collectors.insert("dnf".into(), format!(
+                        "unknown: dnf check-update failed ({})",
+                        code.map(|c| format!("exit {c}")).unwrap_or_else(|| "killed by signal".into())));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                report.collectors.insert("dnf".into(), "not installed".into());
             }
-            report.collectors.insert("dnf".into(), format!("ok ({n} pending)"));
-            patch_checked = true;
+            Err(e) => {
+                report.collectors.insert("dnf".into(), format!("unknown: {e}"));
+            }
         }
     }
     if !patch_checked {
@@ -199,6 +289,74 @@ pub fn collect() -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build `snap list` output the way snap prints it: each column padded to
+    /// the width of its longest cell, two spaces between columns.
+    fn snap_table(rows: &[[&str; 6]]) -> String {
+        let header = ["Name", "Version", "Rev", "Tracking", "Publisher", "Notes"];
+        let mut widths = header.map(str::len);
+        for row in rows {
+            for (i, cell) in row.iter().enumerate() { widths[i] = widths[i].max(cell.len()); }
+        }
+        let mut out = String::new();
+        for row in std::iter::once(&header).chain(rows.iter()) {
+            for (i, cell) in row.iter().enumerate() {
+                out.push_str(&format!("{cell:<width$}", width = widths[i]));
+                out.push_str(if i == 5 { "\n" } else { "  " });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn snap_items_take_the_publisher_column() {
+        let text = snap_table(&[
+            ["core20", "20240416", "2318", "latest/stable", "canonical**", "base"],
+            ["firefox", "128.0.3-1", "4650", "latest/stable", "Mozilla", "-"],
+            ["some-tool", "1.2", "42", "latest/stable", "Igor Ljubuncic", "-"],
+        ]);
+        let items = parse_snap_list(&text);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name_raw, "core20");
+        assert_eq!(items[0].version.as_deref(), Some("20240416"));
+        // Column 3 is Rev, column 5 is the publisher.
+        assert_eq!(items[0].publisher.as_deref(), Some("canonical**"));
+        assert_eq!(items[1].publisher.as_deref(), Some("Mozilla"));
+        // A publisher name with a space stays whole.
+        assert_eq!(items[2].publisher.as_deref(), Some("Igor Ljubuncic"));
+        assert_ne!(items[2].publisher.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn snap_list_edge_cases_stay_honest() {
+        // A header alone is a real "no snaps" answer, not a row.
+        assert!(parse_snap_list(&snap_table(&[])).is_empty());
+        // A non-ASCII name must not shift the publisher column, and two spaces
+        // inside the publisher name must survive.
+        let text = snap_table(&[["café-tool", "2.0", "11", "latest/stable", "Some  Co", "-"]]);
+        let items = parse_snap_list(&text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name_raw, "café-tool");
+        assert_eq!(items[0].publisher.as_deref(), Some("Some  Co"));
+    }
+
+    #[test]
+    fn snap_publisher_is_empty_when_snap_shows_a_dash() {
+        let text = snap_table(&[["locally-built", "0.1", "x1", "-", "-", "disabled"]]);
+        let items = parse_snap_list(&text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].publisher, None);
+        assert_eq!(items[0].version.as_deref(), Some("0.1"));
+    }
+
+    #[test]
+    fn snap_list_without_the_usual_header_keeps_unknown_publisher() {
+        let items = parse_snap_list("Name  Version  Rev\nfoo  1.0  7\n");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name_raw, "foo");
+        assert_eq!(items[0].publisher, None);
+    }
+
     #[test]
     fn linux_collect_runs_and_is_read_only_shaped() {
         let r = collect();
