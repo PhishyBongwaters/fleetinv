@@ -5,8 +5,13 @@ cross-compiled for `x86_64-pc-windows-gnu` on Linux — no Windows
 build machine is needed. Build it in a container with
 `Dockerfile.agent` (see `docs/install.md`), or with
 `cargo build --release -p fleetinv-agent --target x86_64-pc-windows-gnu`
-and a MinGW linker. It has been run live on Windows and reported
-successfully.
+and a MinGW linker.
+
+**Status: not run live yet.** The agent compiles for Windows and its
+Windows-shaped data is covered by tests that run on Linux, but no
+Windows report has reached a server. `docs/LIVE-VERIFY.md` records
+the same. It stays that way until `deploy/windows-live-test.ps1` has
+run on a real host. Do not claim Windows works before then.
 
 ## Install
 
@@ -41,9 +46,45 @@ Register-ScheduledTask -TaskName "fleetinv-agent" -Action $action `
 Registering a Scheduled Task needs admin — a non-admin installer
 cannot create it; run the command above as admin.
 
+The task needs no output redirection: the agent writes its own log
+(`agent.log`, below).
+
 The agent never blocks boot/shutdown: a failed send is queued
 encrypted at rest under `C:\ProgramData\fleetinv-agent\queue\` and
 retried next run. HKCU uninstall keys are NOT read.
+
+## Logs
+
+The agent appends every line it prints to a log file in its data dir:
+
+```
+C:\ProgramData\fleetinv-agent\agent.log
+```
+
+Each line has a UTC timestamp. stdout and stderr are both copied, so a
+Scheduled Task keeps the reasons even though it keeps no console output.
+
+```
+2026-12-14T09:32:54Z fleetinv-agent: report sent for god (812 software, 9 patches; 0 queued flushed)
+2026-12-14T09:32:54Z fleetinv-agent: send failed (…); queueing report
+2026-12-14T09:32:54Z fleetinv-agent: queued (1 reports pending)
+```
+
+- A fatal error is written there too (`server_url is required`, a
+  certificate that cannot be read), and the run exits with code 1.
+- The file rotates at 1 MiB: a full file becomes `agent.log.1` and
+  the next run starts a new `agent.log`. One old file is kept. A daily
+  run writes a few lines, so a year stays inside one file.
+- `--dry-run` writes no log, because it does not touch the data dir.
+- The log holds no secrets: no enrollment token, no client key, no
+  package data. It is created inside the data dir, so it has the
+  permissions set in step 2.
+
+To read it:
+
+```powershell
+Get-Content C:\ProgramData\fleetinv-agent\agent.log -Tail 20
+```
 
 ## Server on Windows
 

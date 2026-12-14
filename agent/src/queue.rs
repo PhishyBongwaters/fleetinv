@@ -79,7 +79,8 @@ impl Queue {
                 Ok(pt) => out.push((path, pt)),
                 Err(_) => {
                     // Corrupt / wrong-key entry: drop it, log, keep going.
-                    eprintln!("fleetinv-agent: dropping undecryptable queued report {}", path.display());
+                    crate::log::log_warn!(
+                        "fleetinv-agent: dropping undecryptable queued report {}", path.display());
                     let _ = fs::remove_file(&path);
                 }
             }

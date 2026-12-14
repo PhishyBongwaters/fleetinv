@@ -7,11 +7,13 @@
 //! "disable TLS" option anywhere.
 mod collect_linux;
 mod collect_windows;
+mod log;
 mod queue;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use fleetinv_common::*;
+use log::{log_say, log_warn};
 use queue::Queue;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,7 +123,7 @@ fn build_client(data_dir: &Path, ca_file: Option<&Path>) -> Result<reqwest::Clie
 }
 
 async fn enroll(config: &Config, token: &str) -> Result<()> {
-    fs::create_dir_all(&config.data_dir)?;
+    // The data dir already exists: main creates it before run().
     // Enrollment is over TLS with the CA pinned — the CA is embedded
     // in the agent binary (build_client above). There is no ca.pem
     // copy step: distribution is the binary alone.
@@ -151,36 +153,98 @@ async fn enroll(config: &Config, token: &str) -> Result<()> {
             let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
         }
     }
-    println!("fleetinv-agent: enrolled — client certificate saved (expires {})",
+    log_say!("fleetinv-agent: enrolled — client certificate saved (expires {})",
         v["expires_at"].as_str().unwrap_or("unknown"));
-    println!("fleetinv-agent: token was single-use; it is now spent on the server.");
+    log_say!("fleetinv-agent: token was single-use; it is now spent on the server.");
     Ok(())
 }
 
-async fn send_report(client: &reqwest::Client, server_url: &str, payload: &[u8]) -> Result<()> {
+/// A failed send, split by what the caller can do next: a `Rejected` report is
+/// dropped, a `Retry` one stays queued. `send_failure` makes the choice.
+enum SendError {
+    Retry(anyhow::Error),
+    Rejected { status: reqwest::StatusCode, body: String },
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // `{e:#}` keeps the cause chain: "error sending request ...: invalid
+            // peer certificate: certificate not valid for name ..." says why,
+            // while the bare message only says the request failed.
+            SendError::Retry(e) => write!(f, "{e:#}"),
+            SendError::Rejected { status, body } => write!(f, "HTTP {status}: {body}"),
+        }
+    }
+}
+
+impl SendError {
+    /// What to do about a report the server will not take, or `None` when a
+    /// retry can work. The advice must name the real cause: a 413 is a size
+    /// problem, so "re-enroll" is wrong for it.
+    fn advice(&self) -> Option<&'static str> {
+        let SendError::Rejected { status, .. } = self else { return None };
+        Some(match status.as_u16() {
+            413 => "the report is larger than the server accepts — cut the package list, or raise the server's report body limit",
+            401 | 403 => "re-enroll this host with a new token if its certificate was revoked or expired, and check that the certificate name matches the hostname",
+            400 | 422 => "the server rejected the report contents — run --dry-run and check the agent and server versions",
+            _ => "the server will not accept this report — check the server log",
+        })
+    }
+}
+
+/// Classify a non-2xx reply. Kept apart from the HTTP call so the split can be
+/// tested without a server. A 4xx is permanent — the same body gets the same
+/// answer — except 408 (the server timed out reading the request) and 429 (too
+/// many requests): there the server was busy, not decisive, so the next run can
+/// work and the report stays queued. Everything else (network, TLS, 5xx) is a
+/// retry too.
+fn send_failure(status: reqwest::StatusCode, body: String) -> SendError {
+    let retryable = matches!(status.as_u16(), 408 | 429);
+    if status.is_client_error() && !retryable {
+        SendError::Rejected { status, body }
+    } else {
+        SendError::Retry(anyhow::anyhow!("server rejected report: HTTP {status}: {body}"))
+    }
+}
+
+async fn send_report(client: &reqwest::Client, server_url: &str, payload: &[u8])
+    -> std::result::Result<(), SendError> {
     let resp = client
         .post(format!("{server_url}/api/v1/report"))
         .header("Content-Type", "application/json")
         .body(payload.to_vec())
-        .send().await.context("report request failed")?;
+        .send().await.map_err(|e| SendError::Retry(e.into()))?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        // 4xx is a permanent rejection (revoked/expired cert, bad
-        // payload, CN mismatch) — retrying will never help, so the
-        // caller must NOT queue it. 5xx / network errors are transient.
-        if status.is_client_error() {
-            anyhow::bail!("permanent rejection: HTTP {status}: {body}");
-        }
-        anyhow::bail!("server rejected report: HTTP {status}: {body}");
+        return Err(send_failure(status, resp.text().await.unwrap_or_default()));
     }
     Ok(())
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let args = Args::parse();
 
+    // The log lives in the data dir so a Scheduled Task — which keeps no console
+    // output — still has the reasons. --dry-run writes nothing to the data dir,
+    // so it is not logged there either.
+    if !args.dry_run {
+        if let Err(e) = fs::create_dir_all(&args.data_dir) {
+            eprintln!("fleetinv-agent: cannot create data dir {}: {e}", args.data_dir.display());
+            std::process::exit(1);
+        }
+        log::init(&args.data_dir);
+    }
+    if let Err(e) = run(args).await {
+        // A fatal error must reach the log too: otherwise the run that failed
+        // leaves the same empty trace this log exists to prevent.
+        log_warn!("fleetinv-agent: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(args: Args) -> Result<()> {
     // Collect. Fail-soft: collectors report "unknown" on error,
     // collection itself does not abort the run.
     #[cfg(target_os = "windows")]
@@ -193,13 +257,14 @@ async fn main() -> Result<()> {
         // the payload to stdout. No server, no queue, no data dir.
         let pretty = serde_json::to_string_pretty(&report)?;
         check_no_secrets(&pretty).map_err(|e| anyhow::anyhow!(e)).context("report failed the no-secrets check")?;
-        println!("{pretty}");
-        eprintln!("fleetinv-agent: dry run — {} software, {} patches; nothing sent, nothing queued",
+        // A dry run opens no log, so these two lines only reach the console.
+        // The helpers still keep every console line on one path.
+        log_say!("{pretty}");
+        log_warn!("fleetinv-agent: dry run — {} software, {} patches; nothing sent, nothing queued",
             report.software.len(), report.patches.len());
         return Ok(());
     }
 
-    fs::create_dir_all(&args.data_dir).context("create data dir")?;
     let config = load_config(&args)?;
 
     if let Some(token) = &args.enroll {
@@ -213,7 +278,7 @@ async fn main() -> Result<()> {
     let client = match build_client(&config.data_dir, config.ca_file.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("fleetinv-agent: no client cert/CA yet ({e}); queueing report, run --enroll first");
+            log_warn!("fleetinv-agent: no client cert/CA yet ({e}); queueing report, run --enroll first");
             queue.enqueue(json.as_bytes())?;
             return Ok(());
         }
@@ -225,27 +290,82 @@ async fn main() -> Result<()> {
     for (path, payload) in queued.drain(..) {
         match send_report(&client, &config.server_url, &payload).await {
             Ok(()) => { queue.remove(&path)?; sent += 1; }
-            Err(e) if e.to_string().contains("permanent rejection") => {
-                eprintln!("fleetinv-agent: queued report permanently rejected, dropping it: {e}");
+            Err(e @ SendError::Rejected { .. }) => {
+                log_warn!("fleetinv-agent: queued report rejected, dropping it — {e}");
+                if let Some(advice) = e.advice() { log_warn!("fleetinv-agent: {advice}"); }
                 queue.remove(&path)?;
             }
-            Err(e) => { eprintln!("fleetinv-agent: queued report still unsendable: {e}"); break; }
+            Err(e) => { log_warn!("fleetinv-agent: queued report still unsendable: {e}"); break; }
         }
     }
     match send_report(&client, &config.server_url, json.as_bytes()).await {
         Ok(()) => {
-            println!("fleetinv-agent: report sent for {} ({} software, {} patches; {} queued flushed)",
+            log_say!("fleetinv-agent: report sent for {} ({} software, {} patches; {} queued flushed)",
                 report.host.hostname, report.software.len(), report.patches.len(), sent);
         }
-        Err(e) if e.to_string().contains("permanent rejection") => {
-            eprintln!("fleetinv-agent: report permanently rejected, not queueing: {e}");
-            println!("fleetinv-agent: re-enroll this host (new token) if its certificate was revoked or expired.");
+        Err(e @ SendError::Rejected { .. }) => {
+            log_warn!("fleetinv-agent: report rejected, not queueing — {e}");
+            if let Some(advice) = e.advice() { log_warn!("fleetinv-agent: {advice}"); }
         }
         Err(e) => {
-            eprintln!("fleetinv-agent: server unreachable ({e}); queueing report");
+            log_warn!("fleetinv-agent: send failed ({e}); queueing report");
             queue.enqueue(json.as_bytes())?;
-            println!("fleetinv-agent: queued ({} reports pending)", queue.count());
+            log_say!("fleetinv-agent: queued ({} reports pending)", queue.count());
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rejected(status: reqwest::StatusCode) -> SendError {
+        SendError::Rejected { status, body: "length limit exceeded".into() }
+    }
+
+    #[test]
+    fn only_a_rejection_carries_advice() {
+        // A network failure or 5xx is a retry, so there is nothing to advise.
+        assert_eq!(SendError::Retry(anyhow::anyhow!("connection refused")).advice(), None);
+        // A 400 is permanent and is about the report, not the certificate.
+        let bad = rejected(reqwest::StatusCode::BAD_REQUEST);
+        let advice = bad.advice().expect("400 is permanent");
+        assert!(advice.contains("report contents"), "400 advice: {advice}");
+        assert!(!advice.contains("re-enroll"), "400 is not a certificate problem: {advice}");
+    }
+
+    #[test]
+    fn a_413_advice_names_size_not_the_certificate() {
+        let too_big = rejected(reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let advice = too_big.advice().expect("413 is permanent");
+        assert!(advice.contains("larger"), "413 advice must name size: {advice}");
+        assert!(!advice.contains("re-enroll"), "413 is not a certificate problem: {advice}");
+        assert_eq!(too_big.to_string(), "HTTP 413 Payload Too Large: length limit exceeded");
+
+        // A revoked or expired certificate is the case where re-enrolling helps.
+        let cert = rejected(reqwest::StatusCode::UNAUTHORIZED);
+        assert!(cert.advice().unwrap().contains("re-enroll"));
+    }
+
+    #[test]
+    fn a_busy_server_keeps_the_report_queued() {
+        // 408 and 429 are 4xx, but a later run can work, so they are retries.
+        for status in [reqwest::StatusCode::REQUEST_TIMEOUT, reqwest::StatusCode::TOO_MANY_REQUESTS] {
+            let e = send_failure(status, "try again later".into());
+            assert!(matches!(e, SendError::Retry(_)), "{status} must stay queued: {e}");
+            assert_eq!(e.advice(), None, "a retry has no advice: {status}");
+        }
+        // The other client errors are permanent, so the report is dropped.
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST, reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN, reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            let e = send_failure(status, String::new());
+            assert!(matches!(e, SendError::Rejected { .. }), "{status} must be dropped: {e}");
+        }
+        // A 5xx was already a retry, and stays one.
+        assert!(matches!(send_failure(reqwest::StatusCode::BAD_GATEWAY, String::new()), SendError::Retry(_)));
+    }
 }
