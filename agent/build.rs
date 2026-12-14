@@ -40,4 +40,19 @@ fn main() {
                 .expect("write embedded_ca.rs");
         }
     }
+
+    // Default server URL, baked in the same way: a per-fleet build needs
+    // nothing external on the host — no URL to type, no config file.
+    // FLEETINV_DEFAULT_SERVER_URL=https://fleetinv.example:8443 at build
+    // time; --server-url / env / agent.conf still override it.
+    println!("cargo:rerun-if-env-changed=FLEETINV_DEFAULT_SERVER_URL");
+    let url = env::var("FLEETINV_DEFAULT_SERVER_URL").unwrap_or_default();
+    if !url.is_empty() && !url.starts_with("https://") {
+        panic!("FLEETINV_DEFAULT_SERVER_URL={url}: must be https:// — plaintext is not allowed");
+    }
+    fs::write(
+        out_dir.join("embedded_url.rs"),
+        format!("pub const EMBEDDED_SERVER_URL: &str = {url:?};\n"),
+    )
+    .expect("write embedded_url.rs");
 }

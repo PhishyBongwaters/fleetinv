@@ -31,8 +31,16 @@ COPY common ./common
 COPY server ./server
 COPY agent ./agent
 COPY ca.pem /tmp/ca.pem
-RUN FLEETINV_CA_PEM=/tmp/ca.pem cargo build --release -p fleetinv-agent --target x86_64-pc-windows-gnu \
-    && FLEETINV_CA_PEM=/tmp/ca.pem cargo build --release -p fleetinv-agent --target x86_64-unknown-linux-musl
+# Bake the server URL in too, so the client installs direct to host and
+# needs nothing external: no URL, no cert file, no config. Supplied at
+# build time, never committed:
+#   docker build -f Dockerfile.agent \
+#     --build-arg FLEETINV_DEFAULT_SERVER_URL=https://<host>:8443 .
+ARG FLEETINV_DEFAULT_SERVER_URL=
+RUN FLEETINV_CA_PEM=/tmp/ca.pem FLEETINV_DEFAULT_SERVER_URL="$FLEETINV_DEFAULT_SERVER_URL" \
+        cargo build --release -p fleetinv-agent --target x86_64-pc-windows-gnu \
+    && FLEETINV_CA_PEM=/tmp/ca.pem FLEETINV_DEFAULT_SERVER_URL="$FLEETINV_DEFAULT_SERVER_URL" \
+        cargo build --release -p fleetinv-agent --target x86_64-unknown-linux-musl
 
 FROM debian:bookworm-slim AS output
 COPY --from=builder /src/target/x86_64-pc-windows-gnu/release/fleetinv-agent.exe /fleetinv-agent.exe

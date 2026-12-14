@@ -21,6 +21,26 @@ use std::path::{Path, PathBuf};
 // CA certificate embedded at build time by agent/build.rs
 // (FLEETINV_CA_PEM). Empty for dev/test builds with no CA baked in.
 include!(concat!(env!("OUT_DIR"), "/embedded_ca.rs"));
+// Default server URL embedded at build time (FLEETINV_DEFAULT_SERVER_URL).
+// Empty for generic builds; a per-fleet build installs direct to host and
+// needs nothing external — no URL, no cert file, no config.
+include!(concat!(env!("OUT_DIR"), "/embedded_url.rs"));
+
+/// Where the agent keeps its certs and offline queue when nothing
+/// overrides it: the platform's machine-wide data directory.
+fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("fleetinv-agent")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/lib/fleetinv-agent")
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "fleetinv-agent", version, about = "Read-only software/patch inventory agent")]
@@ -29,7 +49,8 @@ struct Args {
     #[arg(long, env = "FLEETINV_SERVER_URL")]
     server_url: Option<String>,
     /// Directory for config, certs and the offline queue
-    #[arg(long, env = "FLEETINV_DATA_DIR", default_value = "/var/lib/fleetinv-agent")]
+    /// (default: /var/lib/fleetinv-agent, C:\ProgramData\fleetinv-agent on Windows)
+    #[arg(long, env = "FLEETINV_DATA_DIR", default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
     /// Enroll with a one-time token, then exit (does not send a report)
     #[arg(long)]
@@ -78,8 +99,12 @@ fn load_config(args: &Args) -> Result<Config> {
             }
         }
     }
-    let server_url = server_url.context(
-        "server_url is required: set FLEETINV_SERVER_URL, --server-url, or server_url= in agent.conf")?;
+    // Last resort: the URL baked into a per-fleet build. CLI/env and
+    // agent.conf above still win, so a server move needs no rebuild.
+    let server_url = server_url
+        .or_else(|| (!EMBEDDED_SERVER_URL.is_empty()).then(|| EMBEDDED_SERVER_URL.to_string()))
+        .context(
+            "server_url is required: set FLEETINV_SERVER_URL, --server-url, or server_url= in agent.conf")?;
     if !server_url.starts_with("https://") {
         anyhow::bail!("server_url must be https:// — plaintext is not allowed");
     }
