@@ -175,11 +175,13 @@ fn db_error(verb: &str, e: &rusqlite::Error) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not {verb} the database: {e}"))
 }
 
-/// The 500 a failed database call answers on a route with no admin session
-/// (`/api/v1/enroll`, the admin login). The cause goes to the server log and the
-/// caller gets one fixed message: a public reply must not name tables or columns.
-fn db_public_error(verb: &str, e: &rusqlite::Error) -> Response {
-    eprintln!("fleetinv-server: database {verb} failed (public route): {e}");
+/// The 500 a failure answers on a route with no admin session (`/api/v1/enroll`,
+/// the admin login, `/api/v1/report`). `what` names the step, e.g. "database
+/// read". The cause goes to the server log and the caller gets one fixed
+/// message, so a public reply never names tables, columns or files. It takes any
+/// error that can be printed, because the ingest returns an `anyhow::Error`.
+fn public_error(what: &str, e: &dyn std::fmt::Display) -> Response {
+    eprintln!("fleetinv-server: {what} failed (public route): {e}");
     err(StatusCode::INTERNAL_SERVER_ERROR, "server error, try again later")
 }
 
@@ -280,13 +282,13 @@ fn record_enrollment(conn: &mut rusqlite::Connection, token_id: i64, hostname: &
                      issued: &ca::IssuedClientCert) -> Result<(), Response> {
     let now = fleetinv_common::utc_now();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| db_public_error("write", &e))?;
+        .map_err(|e| public_error("database write", &e))?;
     tx.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
-        params![now, hostname, token_id]).map_err(|e| db_public_error("write", &e))?;
+        params![now, hostname, token_id]).map_err(|e| public_error("database write", &e))?;
     tx.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
         params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at])
-        .map_err(|e| db_public_error("write", &e))?;
-    tx.commit().map_err(|e| db_public_error("write", &e))?;
+        .map_err(|e| public_error("database write", &e))?;
+    tx.commit().map_err(|e| public_error("database write", &e))?;
     Ok(())
 }
 
@@ -303,7 +305,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
             .optional();
         match found {
             Ok(row) => row,
-            Err(e) => return db_public_error("read", &e),
+            Err(e) => return public_error("database read", &e),
         }
     };
     let Some((id, expires_at, used_at)) = row else {
@@ -373,7 +375,7 @@ async fn report(State(state): State<AppState>, headers: HeaderMap,
             state.db.audit("agent", "report_ok", &format!("host={} software={} patches={}", rep.host.hostname, rep.software.len(), rep.patches.len()), Some(&ip));
             Json(serde_json::json!({ "status": "ok", "host": rep.host.hostname })).into_response()
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("store failed: {e}")),
+        Err(e) => public_error("database write", &e),
     }
 }
 
@@ -406,7 +408,7 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
         let written = (&conn).execute(
             "INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
             params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
-        if let Err(e) = written { return db_public_error("write", &e); }
+        if let Err(e) = written { return public_error("database write", &e); }
     }
     state.db.audit(&req.username, "login_ok", "", Some(&ip));
     let cookie = format!("fleetinv_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=28800");
@@ -856,12 +858,19 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let err = (&conn).query_row("SELECT n FROM missing", [], |r| r.get::<_, i64>(0))
             .expect_err("the table is missing");
-        let resp = db_public_error("read", &err);
+        let resp = public_error("database read", &err);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(!body.contains("missing"), "the body must not name a table: {body}");
         assert!(body.contains("server error"), "the body keeps a generic message: {body}");
+
+        // The ingest reports `anyhow::Error`, which is not a `rusqlite::Error`.
+        let ingest: anyhow::Error = anyhow::anyhow!("no such table: reports");
+        let resp = public_error("database write", &ingest);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("reports"), "an ingest cause must not leak either: {body}");
     }
 
     #[test]
