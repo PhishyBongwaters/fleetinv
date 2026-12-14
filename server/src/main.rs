@@ -165,35 +165,29 @@ where
 {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params, map)?;
-    let mut out = Vec::new();
-    for row in rows { out.push(row?); }
-    Ok(out)
+    rows.collect()
 }
 
-/// The first row of one query, or `None` when it matches nothing. A failed
-/// prepare, query or decode is an `Err`, so "no such row" and "the read broke"
-/// stay different answers (§9).
-fn query_one<T, P, F>(conn: &rusqlite::Connection, sql: &str, params: P, map: F)
-    -> std::result::Result<Option<T>, rusqlite::Error>
-where
-    P: rusqlite::Params,
-    F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-{
-    conn.query_row(sql, params, map).optional()
+/// The one 500 a failed database call answers on an admin route (§9). `verb` is
+/// "read" or "write", so the cause says what failed. The caller already holds
+/// an admin session, so the cause may name tables and columns.
+fn db_error(verb: &str, e: &rusqlite::Error) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not {verb} the database: {e}"))
 }
 
-/// One row for a handler: a read that fails answers 500, and `None` still means
-/// "no such row" for the caller to answer 401 or 404.
-/// Use as `let row = db_row!(conn, SQL, params![x], |r| r.get(0));`.
-macro_rules! db_row {
-    ($conn:expr, $sql:expr, $params:expr, $map:expr) => {
-        match query_one(&$conn, $sql, $params, $map) {
-            Ok(row) => row,
-            Err(e) => return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("could not read the database: {e}"),
-            ),
-        }
+/// The 500 a failed database call answers on a route with no admin session
+/// (`/api/v1/enroll`, the admin login). The cause goes to the server log and the
+/// caller gets one fixed message: a public reply must not name tables or columns.
+fn db_public_error(verb: &str, e: &rusqlite::Error) -> Response {
+    eprintln!("fleetinv-server: database {verb} failed (public route): {e}");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "server error, try again later")
+}
+
+/// The shared 500 arm of the three macros below. `db_fail!("read", e)` expands
+/// to a `return` of that response, so the caller uses it as a match arm.
+macro_rules! db_fail {
+    ($verb:literal, $e:expr) => {
+        return db_error($verb, &$e)
     };
 }
 
@@ -203,32 +197,30 @@ macro_rules! db_rows {
     ($conn:expr, $sql:expr, $params:expr, $map:expr) => {
         match query_rows(&$conn, $sql, $params, $map) {
             Ok(rows) => rows,
-            Err(e) => return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("could not read the database: {e}"),
-            ),
+            Err(e) => db_fail!("read", e),
         }
     };
 }
 
-/// Run one write. A failed write returns `Err` so the handler can answer 500:
-/// `0` rows changed is the answer for "no such row", not for "the write broke".
-fn execute_write<P: rusqlite::Params>(conn: &rusqlite::Connection, sql: &str, params: P)
-    -> std::result::Result<usize, rusqlite::Error>
-{
-    conn.execute(sql, params)
+/// One row for a handler: a read that fails answers 500, and `None` still means
+/// "no such row" for the caller to answer 401 or 404.
+/// Use as `let row = db_row!(conn, SQL, params![x], |r| r.get(0));`.
+macro_rules! db_row {
+    ($conn:expr, $sql:expr, $params:expr, $map:expr) => {
+        match (&$conn).query_row($sql, $params, $map).optional() {
+            Ok(row) => row,
+            Err(e) => db_fail!("read", e),
+        }
+    };
 }
 
 /// A write for a handler: a failed write answers 500, never "0 rows changed".
 /// Use as `let n = db_write!(conn, SQL, params![x]);`.
 macro_rules! db_write {
     ($conn:expr, $sql:expr, $params:expr) => {
-        match execute_write(&$conn, $sql, $params) {
+        match (&$conn).execute($sql, $params) {
             Ok(n) => n,
-            Err(e) => return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("could not write the database: {e}"),
-            ),
+            Err(e) => db_fail!("write", e),
         }
     };
 }
@@ -262,11 +254,10 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, 
     })?;
     // A broken read is a 500, not "not logged in": the caller must not re-login
     // or drop its cookie because the database failed.
-    let row: Option<(String, String)> = query_one(&conn,
+    let row: Option<(String, String)> = (&conn).query_row(
         "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
-        params![hash], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not read the database: {e}")))?;
+        params![hash], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+        .map_err(|e| db_error("read", &e))?;
     match row {
         Some((user, exp)) if exp > fleetinv_common::utc_now() => Ok(user),
         _ => Err(err(StatusCode::UNAUTHORIZED, "session expired or invalid")),
@@ -282,6 +273,23 @@ async fn health() -> Json<serde_json::Value> {
 #[derive(Deserialize)]
 struct EnrollReq { token: String, hostname: Option<String> }
 
+/// The two enrollment writes in one immediate transaction: a host must not end
+/// up with a burned token and no cert row. A failure is the public 500, because
+/// `/enroll` has no admin session (§9).
+fn record_enrollment(conn: &mut rusqlite::Connection, token_id: i64, hostname: &str,
+                     issued: &ca::IssuedClientCert) -> Result<(), Response> {
+    let now = fleetinv_common::utc_now();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| db_public_error("write", &e))?;
+    tx.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
+        params![now, hostname, token_id]).map_err(|e| db_public_error("write", &e))?;
+    tx.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
+        params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at])
+        .map_err(|e| db_public_error("write", &e))?;
+    tx.commit().map_err(|e| db_public_error("write", &e))?;
+    Ok(())
+}
+
 async fn enroll(State(state): State<AppState>, headers: HeaderMap,
                 ConnectInfo(addr): ConnectInfo<SocketAddr>,
                 Json(req): Json<EnrollReq>) -> Response {
@@ -289,9 +297,14 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     let hash = sha256_hex(&req.token);
     let row: Option<(i64, String, String)> = {
         let conn = db_conn!(state);
-        db_row!(conn,
+        let found = (&conn).query_row(
             "SELECT id, expires_at, used_at FROM enrollment_tokens WHERE token_hash = ?1",
             params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
+            .optional();
+        match found {
+            Ok(row) => row,
+            Err(e) => return db_public_error("read", &e),
+        }
     };
     let Some((id, expires_at, used_at)) = row else {
         state.db.audit("enroll", "enroll_failed", "unknown token", Some(&ip));
@@ -307,20 +320,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     };
     {
         let mut conn = db_conn!(state);
-        let now = fleetinv_common::utc_now();
-        // Both writes or neither: a host must not end up with a burned token
-        // and no cert row. A failed write or commit answers 500 (§9).
-        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            Ok(tx) => tx,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not write the database: {e}")),
-        };
-        db_write!(tx, "UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
-            params![now, hostname, id]);
-        db_write!(tx, "INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
-            params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at]);
-        if let Err(e) = tx.commit() {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not write the database: {e}"));
-        }
+        if let Err(r) = record_enrollment(&mut conn, id, &hostname, &issued) { return r; }
     }
     state.db.audit("enroll", "enroll_ok", &format!("host={hostname} fingerprint={}", issued.fingerprint_sha256), Some(&ip));
     Json(serde_json::json!({
@@ -403,8 +403,10 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
     let expires = (chrono::Utc::now() + chrono::Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
         let conn = db_conn!(state);
-        db_write!(conn, "INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
+        let written = (&conn).execute(
+            "INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
             params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
+        if let Err(e) = written { return db_public_error("write", &e); }
     }
     state.db.audit(&req.username, "login_ok", "", Some(&ip));
     let cookie = format!("fleetinv_session={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=28800");
@@ -809,7 +811,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_write, query_one, query_rows};
+    use super::*;
 
     #[test]
     fn a_failed_row_read_is_an_error_not_an_empty_list() {
@@ -834,39 +836,48 @@ mod tests {
         assert_eq!(ok, vec!["x".to_string()]);
     }
 
-    #[test]
-    fn a_failed_row_lookup_is_an_error_not_none() {
+    // Handler-shaped uses of the three helpers. What they share is the 500 arm,
+    // so that arm is what this test puts under a server-free check.
+    fn rows_handler(conn: &rusqlite::Connection) -> Response {
+        let rows: Vec<String> = db_rows!(conn, "SELECT n FROM t", [], |r| r.get(0));
+        Json(rows).into_response()
+    }
+    fn row_handler(conn: &rusqlite::Connection) -> Response {
+        let row: Option<String> = db_row!(conn, "SELECT n FROM t WHERE n = 'x'", [], |r| r.get(0));
+        Json(row).into_response()
+    }
+    fn write_handler(conn: &rusqlite::Connection) -> Response {
+        let n = db_write!(conn, "DELETE FROM t WHERE n = 'x'", []);
+        Json(n).into_response()
+    }
+
+    #[tokio::test]
+    async fn a_public_route_does_not_leak_the_database_error() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE t (n TEXT NOT NULL)").unwrap();
-
-        // No matching row is `None`: "no such token, session or host".
-        let none: Option<String> = query_one(&conn, "SELECT n FROM t WHERE n = ?1", rusqlite::params!["x"], |r| r.get(0)).unwrap();
-        assert!(none.is_none());
-
-        // A query that cannot run is an error, not `None`.
-        let broken: Result<Option<String>, _> = query_one(&conn, "SELECT n FROM missing WHERE n = ?1", rusqlite::params!["x"], |r| r.get(0));
-        assert!(broken.is_err(), "a failed lookup must not look like no row");
-
-        // A row that does not decode is an error too.
-        conn.execute("INSERT INTO t (n) VALUES ('x')", []).unwrap();
-        let undecodable: Result<Option<i64>, _> = query_one(&conn, "SELECT n FROM t", [], |r| r.get(0));
-        assert!(undecodable.is_err(), "a bad row must not look like no row");
-
-        let some: Option<String> = query_one(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
-        assert_eq!(some, Some("x".to_string()));
+        let err = (&conn).query_row("SELECT n FROM missing", [], |r| r.get::<_, i64>(0))
+            .expect_err("the table is missing");
+        let resp = db_public_error("read", &err);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("missing"), "the body must not name a table: {body}");
+        assert!(body.contains("server error"), "the body keeps a generic message: {body}");
     }
 
     #[test]
-    fn a_failed_write_is_an_error_not_zero_rows() {
+    fn a_failed_database_call_answers_500() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t (n TEXT NOT NULL)").unwrap();
 
-        // A write that matches no row is really 0: "no such token or cert".
-        let none = execute_write(&conn, "DELETE FROM t WHERE n = ?1", rusqlite::params!["x"]).unwrap();
-        assert_eq!(none, 0);
+        // No rows, no matching row and no changed row are real answers.
+        assert_eq!(rows_handler(&conn).status(), StatusCode::OK);
+        assert_eq!(row_handler(&conn).status(), StatusCode::OK);
+        assert_eq!(write_handler(&conn).status(), StatusCode::OK);
 
-        // A write that cannot run is an error, not 0 rows changed.
-        let broken = execute_write(&conn, "DELETE FROM missing WHERE n = ?1", rusqlite::params!["x"]);
-        assert!(broken.is_err(), "a failed write must not look like no such row");
+        // With the table gone each of them answers 500 with the cause.
+        conn.execute_batch("DROP TABLE t").unwrap();
+        assert_eq!(rows_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(row_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(write_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
