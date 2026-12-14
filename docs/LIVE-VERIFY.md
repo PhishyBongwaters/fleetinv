@@ -1122,3 +1122,10 @@ rows              added git 2.40 dpkg · removed openssl 3.0.16 dpkg
 The screenshot was taken from that run. The browser console held one message,
 the usual "input should have autocomplete attributes" hint, and no errors. The
 server was stopped after the check.
+
+The tab was then simplified (one effect instead of two, a derived host instead
+of a default written into state, `null` meaning "loading" so the previous host's
+rows cannot show, and one label/colour helper per cell). The build was run
+again, the page reloaded and the picker used with the keyboard: the History tab
+opened on `db01` with `No change events for this host yet.`, and choosing `web01`
+listed the same five rows. The server was stopped after that second run.
