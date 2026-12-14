@@ -96,6 +96,15 @@ export default function App() {
   async function revokeToken(id: number) { await api(`/api/v1/admin/tokens/${id}/revoke`, { method: 'POST' }); loadAll() }
   async function revokeCert(fp: string) { await api(`/api/v1/admin/certs/${encodeURIComponent(fp)}/revoke`, { method: 'POST' }); loadAll() }
 
+  // The fleet query, from the form as it stands: the table shows it and the CSV
+  // link downloads it, so the two cannot disagree.
+  const fleetParams = new URLSearchParams({
+    from: `${historyFrom}T00:00:00Z`,
+    to: `${historyTo}T23:59:59Z`,
+  })
+  if (historyChange) fleetParams.set('event', historyChange)
+  if (historyName.trim()) fleetParams.set('q', historyName.trim())
+
   // One host: asks the per-host endpoint. All hosts: asks the fleet endpoint
   // with the date range, the change and the name filter. The effect below loads
   // on a scope, host or change change; the dates and the name wait for Refresh.
@@ -104,13 +113,8 @@ export default function App() {
     setHistory(null) // null is "loading": the previous answer must not show here
     try {
       if (fleet) {
-        const qs = new URLSearchParams({
-          limit: '500',
-          from: `${historyFrom}T00:00:00Z`,
-          to: `${historyTo}T23:59:59Z`,
-        })
-        if (historyChange) qs.set('event', historyChange)
-        if (historyName.trim()) qs.set('q', historyName.trim())
+        const qs = new URLSearchParams(fleetParams)
+        qs.set('limit', '500')
         const r: EventsResponse = await api(`/api/v1/events?${qs}`)
         setHistory(r.events)
       } else {
@@ -238,7 +242,7 @@ export default function App() {
       <p style={{ color: '#555', fontSize: 13 }}>
         One row per change between two reports: a package or patch added, removed or with a different version.
         A host that reported the same inventory twice has no new rows. Newest first: one host shows up to 200 rows,
-        all hosts up to 500.
+        all hosts up to 500. "Download CSV" gives the same rows for the dates and filters above.
       </p>
       {hosts.length === 0 && !fleet
         ? <p>No hosts yet. Enroll one (Tokens tab) and its events appear here after its second report.</p>
@@ -265,6 +269,7 @@ export default function App() {
                 {hosts.map(h => <option key={h.hostname} value={h.hostname}>{h.hostname}</option>)}
               </select>}
             {' '}<button onClick={() => loadHistory()}>Refresh</button>
+            {fleet && <>{' '}<a href={`/api/v1/events.csv?${fleetParams}`}>Download CSV</a></>}
             {history && history.length > 0 && <span style={{ color: '#666', fontSize: 13 }}>
               {' '}— {history.length} event(s){fleet && history.length === 500 ? ' (first 500)' : ''}
             </span>}

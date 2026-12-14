@@ -618,12 +618,18 @@ struct EventQuery {
 const KIND_FILTERS: [&str; 2] = ["software", "patch"];
 const CHANGE_FILTERS: [&str; 3] = ["added", "removed", "version_changed"];
 
+/// Rows an endpoint returns when `limit` is not given, and its ceiling. The JSON
+/// view is a page on a screen; the CSV is a download to share, so it takes more.
+const EVENT_LIMIT: (i64, i64) = (200, 1000);
+const EVENT_CSV_LIMIT: (i64, i64) = (20_000, 100_000);
+
 /// Read the query string of the fleet endpoint. A bound is normalised to UTC
 /// with whole seconds because the rows store `at` that way and the comparison is
 /// a string one: left as they are, an offset such as `+02:00` would shift the
 /// range. A bound that does not parse, an unknown kind and an unknown change
 /// are all a 400 with the reason, so a typo cannot look like "no changes".
-fn parse_event_query(q: &HashMap<String, String>) -> Result<EventQuery, Response> {
+fn parse_event_query(q: &HashMap<String, String>, limits: (i64, i64)) -> Result<EventQuery, Response> {
+    let (default_limit, max_limit) = limits;
     let pick = |key: &str| q.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let bound = |key: &str| -> Result<Option<String>, Response> {
         match pick(key) {
@@ -646,7 +652,7 @@ fn parse_event_query(q: &HashMap<String, String>) -> Result<EventQuery, Response
         event,
         // A case-insensitive substring of the package or patch id.
         like: pick("q").map(|v| format!("%{}%", v.to_lowercase())),
-        limit: q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200).clamp(1, 1000),
+        limit: q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(default_limit).clamp(1, max_limit),
     })
 }
 
@@ -656,14 +662,8 @@ fn parse_event_query(q: &HashMap<String, String>) -> Result<EventQuery, Response
 async fn fleet_events_view(State(state): State<AppState>, headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
-    let f = match parse_event_query(&q) { Ok(f) => f, Err(r) => return r };
-    let rows = match state.db.fleet_events(f.from.as_deref(), f.to.as_deref(), f.kind.as_deref(),
-        f.event.as_deref(), f.like.as_deref(), f.limit)
-    {
-        Ok(rows) => rows,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not read the change history: {e}")),
-    };
+    let f = match parse_event_query(&q, EVENT_LIMIT) { Ok(f) => f, Err(r) => return r };
+    let rows = match fleet_rows(&state, &f) { Ok(rows) => rows, Err(r) => return r };
     let events: Vec<serde_json::Value> = rows.into_iter()
         .map(|(hostname, e)| {
             let mut v = event_json(e);
@@ -671,6 +671,36 @@ async fn fleet_events_view(State(state): State<AppState>, headers: HeaderMap,
             v
         }).collect();
     Json(serde_json::json!({ "events": events })).into_response()
+}
+
+/// The same query as the JSON view, as a download. The filters and the date
+/// range are the same, so a CSV says exactly what the tab shows.
+async fn fleet_events_csv(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let f = match parse_event_query(&q, EVENT_CSV_LIMIT) { Ok(f) => f, Err(r) => return r };
+    let rows = match fleet_rows(&state, &f) { Ok(rows) => rows, Err(r) => return r };
+    let mut out = String::from("hostname,at,event,kind,id,source,from_version,to_version\n");
+    for (hostname, e) in rows {
+        out.push_str(&format!("{},{},{},{},{},{},{},{}\n", csv_field(&hostname), csv_field(&e.at),
+            csv_field(&e.event), csv_field(&e.kind), csv_field(&e.id), csv_field(&e.source),
+            csv_field(e.from_version.as_deref().unwrap_or("")),
+            csv_field(e.to_version.as_deref().unwrap_or(""))));
+    }
+    ([(header::CONTENT_TYPE, "text/csv"),
+      (header::CONTENT_DISPOSITION, "attachment; filename=\"fleetinv-events.csv\"")], out).into_response()
+}
+
+fn fleet_rows(state: &AppState, f: &EventQuery) -> Result<Vec<(String, db::ChangeEvent)>, Response> {
+    state.db.fleet_events(f.from.as_deref(), f.to.as_deref(), f.kind.as_deref(),
+        f.event.as_deref(), f.like.as_deref(), f.limit)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not read the change history: {e}")))
+}
+
+/// One CSV field, always quoted, the shape `/api/v1/export.csv` already uses.
+fn csv_field(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 async fn search_software(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -730,7 +760,7 @@ async fn audit_view(State(state): State<AppState>, headers: HeaderMap) -> Respon
 async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let mut out = String::from("hostname,name_raw,name_normalized,package_id,version,publisher,source\n");
-    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let esc = csv_field;
     {
         let conn = db_conn!(state);
         let rows: Vec<(String, String, String, String, String, String, String)> = db_rows!(conn,
@@ -873,6 +903,7 @@ async fn main() -> Result<()> {
         .route("/api/v1/hosts/{hostname}", get(host_detail))
         .route("/api/v1/hosts/{hostname}/events", get(host_events))
         .route("/api/v1/events", get(fleet_events_view))
+        .route("/api/v1/events.csv", get(fleet_events_csv))
         .route("/api/v1/software", get(search_software))
         .route("/api/v1/patches", get(list_patches))
         .route("/api/v1/audit", get(audit_view))
@@ -987,7 +1018,15 @@ mod tests {
     fn event_query(pairs: &[(&str, &str)]) -> Result<EventQuery, Response> {
         let q: HashMap<String, String> = pairs.iter()
             .map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        parse_event_query(&q)
+        parse_event_query(&q, EVENT_LIMIT)
+    }
+
+    #[test]
+    fn an_event_csv_field_is_quoted_and_escapes_quotes() {
+        assert_eq!(csv_field("curl"), "\"curl\"");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field(""), "\"\"");
     }
 
     #[test]
@@ -1018,6 +1057,12 @@ mod tests {
         assert_eq!(wide.like.as_deref(), Some("%curl%"));
         assert_eq!(wide.limit, 1000);
         assert_eq!(event_query(&[("limit", "0")]).unwrap().limit, 1);
+
+        // The CSV takes many more rows than the JSON page, and still clamps.
+        let csv: HashMap<String, String> = HashMap::new();
+        assert_eq!(parse_event_query(&csv, EVENT_CSV_LIMIT).unwrap().limit, 20_000);
+        let csv = [("limit".to_string(), "999999".to_string())].into_iter().collect();
+        assert_eq!(parse_event_query(&csv, EVENT_CSV_LIMIT).unwrap().limit, 100_000);
     }
 
     #[test]
