@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn parse_server_sans_dns_and_ip() {
         let sans = parse_server_sans(
-            "localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122",
+            "localhost,fleetinv,127.0.0.1,fleetinv.example.com,192.0.2.20,198.51.100.122",
         )
         .unwrap();
         assert_eq!(sans.len(), 6);
@@ -296,7 +296,7 @@ mod tests {
             vec![
                 "localhost".to_string(),
                 "fleetinv".to_string(),
-                "1070-d.tail8977ff.ts.net".to_string()
+                "fleetinv.example.com".to_string()
             ]
         );
         assert!(parse_server_sans("").is_err());
@@ -312,7 +312,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let ca = load_or_create_ca(&dir).unwrap();
         let sans = parse_server_sans(
-            "localhost,fleetinv,127.0.0.1,1070-d.tail8977ff.ts.net,192.168.2.20,100.119.58.122",
+            "localhost,fleetinv,127.0.0.1,fleetinv.example.com,192.0.2.20,198.51.100.122",
         )
         .unwrap();
         let (sc, _sk) = load_or_create_server_cert(&ca, &dir, &sans).unwrap();
@@ -343,9 +343,9 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect();
-        assert!(names.contains(&"1070-d.tail8977ff.ts.net".to_string()), "{names:?}");
-        assert!(names.contains(&"192.168.2.20".to_string()), "{names:?}");
-        assert!(names.contains(&"100.119.58.122".to_string()), "{names:?}");
+        assert!(names.contains(&"fleetinv.example.com".to_string()), "{names:?}");
+        assert!(names.contains(&"192.0.2.20".to_string()), "{names:?}");
+        assert!(names.contains(&"198.51.100.122".to_string()), "{names:?}");
         assert!(names.contains(&"localhost".to_string()), "{names:?}");
         let _ = fs::remove_dir_all(&dir);
     }

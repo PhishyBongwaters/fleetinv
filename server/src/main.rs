@@ -287,8 +287,15 @@ fn record_enrollment(conn: &mut rusqlite::Connection, token_id: i64, hostname: &
     let now = fleetinv_common::utc_now();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| public_error("database write", &e))?;
-    tx.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
+    // The used_at guard is what makes the token single-use: the caller's
+    // earlier read can race a concurrent enroll with the same token, so the
+    // claim itself must fail when the token is already spent.
+    let claimed = tx.execute(
+        "UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3 AND used_at IS NULL",
         params![now, hostname, token_id]).map_err(|e| public_error("database write", &e))?;
+    if claimed != 1 {
+        return Err(err(StatusCode::UNAUTHORIZED, "token already used"));
+    }
     tx.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
         params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at])
         .map_err(|e| public_error("database write", &e))?;
@@ -777,10 +784,28 @@ async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Respon
 }
 
 // ---- static UI ----------------------------------------------------------
+/// Resolve a UI request path inside `web_dir`, or `None` when it escapes.
+/// The wildcard capture arrives percent-decoded, so `..` segments are literal:
+/// joining without a check served files outside the web root (the admin
+/// password file, the CA key) to unauthenticated callers. Canonicalizing both
+/// sides also closes symlink escapes. A path that does not exist resolves to
+/// `None`, and the caller falls back to the SPA index as before.
+fn resolve_web_path(web_dir: &std::path::Path, path: &str) -> Option<PathBuf> {
+    let root = web_dir.canonicalize().ok()?;
+    let resolved = root.join(path.trim_start_matches('/')).canonicalize().ok()?;
+    resolved.starts_with(&root).then_some(resolved)
+}
+
 async fn serve_ui(State(state): State<AppState>, Path(path): Path<String>) -> Response {
-    let mut p = state.web_dir.join(&path);
-    if path.is_empty() || path == "/" { p = state.web_dir.join("index.html"); }
-    if !p.exists() { p = state.web_dir.join("index.html"); }
+    let index = state.web_dir.join("index.html");
+    let p = if path.is_empty() || path == "/" {
+        index
+    } else {
+        match resolve_web_path(&state.web_dir, &path) {
+            Some(p) if p.is_file() => p,
+            _ => index,
+        }
+    };
     match std::fs::read(&p) {
         Ok(bytes) => {
             let ct = match p.extension().and_then(|e| e.to_str()) {
@@ -1080,5 +1105,49 @@ mod tests {
         assert_eq!(rows_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(row_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(write_handler(&conn).status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn web_paths_cannot_escape_the_web_root() {
+        let base = std::env::temp_dir().join(format!("fleetinv-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let web = base.join("web");
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "ui").unwrap();
+        std::fs::write(web.join("assets/app.js"), "js").unwrap();
+        std::fs::write(base.join("server.env"), "secret").unwrap();
+
+        // Real files inside the root resolve, with or without a leading slash.
+        assert!(resolve_web_path(&web, "index.html").is_some());
+        assert!(resolve_web_path(&web, "/assets/app.js").is_some());
+        // Traversal, in every spelling that reaches the handler decoded, does not.
+        assert!(resolve_web_path(&web, "../server.env").is_none());
+        assert!(resolve_web_path(&web, "assets/../../server.env").is_none());
+        assert!(resolve_web_path(&web, "/../server.env").is_none());
+        // Missing files stay missing, so the SPA fallback still applies.
+        assert!(resolve_web_path(&web, "no-such-page").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_enrollment_token_can_only_be_claimed_once() {
+        let db = db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO enrollment_tokens (token_hash, label, created_at, expires_at) VALUES ('h','t','2026-01-01T00:00:00Z','2999-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+        let token_id = conn.last_insert_rowid();
+        let issued = ca::IssuedClientCert {
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            fingerprint_sha256: "ab".repeat(32),
+            serial_hex: "01".into(),
+            expires_at: "2999-01-01T00:00:00Z".into(),
+        };
+        assert!(record_enrollment(&mut conn, token_id, "host-a", &issued).is_ok());
+        // The second claim of the same token is refused, not a second cert.
+        let second = record_enrollment(&mut conn, token_id, "host-b", &issued);
+        assert_eq!(second.unwrap_err().status(), StatusCode::UNAUTHORIZED);
     }
 }
