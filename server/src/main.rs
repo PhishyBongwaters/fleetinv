@@ -318,7 +318,9 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     let hostname = hostname.trim().to_string();
     if hostname.is_empty() || hostname.len() > 253 { return err(StatusCode::BAD_REQUEST, "bad hostname"); }
     let issued = match ca::issue_client_cert(&state.ca, &hostname) {
-        Ok(c) => c, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("cert issuance failed: {e}")),
+        Ok(c) => c,
+        // No admin session here: the cause goes to the log, not the reply.
+        Err(e) => return public_error("cert issuance", &e),
     };
     {
         let mut conn = db_conn!(state);
@@ -871,6 +873,15 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(!body.contains("reports"), "an ingest cause must not leak either: {body}");
+
+        // The certificate issuance on `/enroll` reports a file error, not a
+        // database one.
+        let io = std::io::Error::other("permission denied: /data/ca-key.pem");
+        let resp = public_error("cert issuance", &io);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("ca-key"), "the body must not name a file: {body}");
+        assert!(body.contains("server error"), "the body keeps a generic message: {body}");
     }
 
     #[test]
