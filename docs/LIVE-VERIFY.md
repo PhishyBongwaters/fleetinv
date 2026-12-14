@@ -1164,3 +1164,24 @@ dates 2026-12-08 to 2026-12-14, "Any change" => 6 rows with `web01` and `db01` i
 the Host column, newest first. Choosing "Removed" reloaded on its own and left
 one row (`web01`, openssl, 3.0.16). The browser console held no errors. The
 server and the throwaway HTTP front were stopped after the check.
+
+The `from`/`to` bounds were compared as raw strings, so an offset shifted the
+range: `2026-12-11T10:00:00+02:00` is `08:00Z`, but as a string it sorts after
+`2026-12-11T08:00:00Z`, so the row at that time dropped out of a `from` range
+and an early `to` still kept it. `utc_seconds()` now parses the bound and writes
+it back as `to_rfc3339_opts(SecondsFormat::Secs, true)`, the shape the rows
+store. Test: `a_timestamp_with_an_offset_is_normalised_before_comparison` shows
+that the raw string sorts later, that `+02:00`, `-02:00`, `Z` and a `.750`
+fraction all give one string, and that a bare date is not a timestamp. Live
+check on the same data, with `%2B` for the plus sign:
+
+```
+from 2026-12-11T10:00:00+02:00 (=08:00Z)   6 events, db01 08:00Z included
+from 2026-12-11T08:00:00Z                  6 events, same rows
+to   2026-12-11T09:59:59+02:00 (=07:59:59Z) 0 events
+to   2026-12-11T07:59:59Z                   0 events
+from 2026-12-11T11:00:00+02:00 (=09:00Z)    5 events, db01 row gone
+from 2026-12-11T10:00:00+02:00 (bare +)     400, because `+` is a space in a query
+```
+
+`cargo test -p fleetinv-server` => 25 passed.

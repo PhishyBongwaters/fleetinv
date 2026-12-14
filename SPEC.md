@@ -292,7 +292,9 @@ Versioned REST under `/api/v1`:
   either case, because that is the answer for a host with no changes),
   `GET /api/v1/events?from=&to=&kind=&event=&q=&limit=` (the same change
   events for the whole fleet, newest first, each row with its hostname:
-  `from` and `to` are RFC 3339 timestamps compared as strings, `kind` is
+  `from` and `to` are RFC 3339 timestamps, normalised to UTC with whole
+  seconds before the string comparison, so an offset such as `+02:00` selects
+  the same range as the matching `Z` time, `kind` is
   `software` or `patch`, `event` is `added`, `removed` or `version_changed`,
   `q` is a case-insensitive substring of the package or patch id, and `limit`
   defaults to 200 with a maximum of 1000; a `from` or `to` that is not a
