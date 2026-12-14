@@ -300,7 +300,11 @@ Versioned REST under `/api/v1`:
   is missing (enrollment token, admin session, host). Enrollment marks the token used
   and stores the cert row in one immediate transaction, so a failed write leaves
   the token usable; `POST /api/v1/enroll`, the admin login and the logout
-  session write answer `500` with the cause when they fail.
+  session write answer `500` with the cause when they fail. Ingest
+  (`POST /api/v1/report`) stops with `500` when its own read of the host fails,
+  instead of treating the host as new. An audit write that fails is printed to
+  the server log with its actor and action and does not change the handler's
+  answer: the action it records already happened.
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
 - `GET /api/v1/health` — no auth.
 

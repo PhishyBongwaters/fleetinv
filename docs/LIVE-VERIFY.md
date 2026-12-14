@@ -918,3 +918,34 @@ database read, so the `500` above is the read and not the missing login. Test
 `a_failed_row_lookup_is_an_error_not_none` covers the helper without a server:
 no matching row is `None`, a missing table is `Err`, a row that does not decode
 is `Err`. The server was stopped after the check.
+
+### The audit write and the ingest host read (2026-12-14)
+
+`Db::audit` dropped the `INSERT` result and `store_report` looked the host up
+with `.ok()`. A failed audit write therefore vanished, and a broken host read
+inside the ingest went on to create the host row. Now `audit` prints the cause
+to the server log with its actor and action, and the ingest returns the read
+error, so `/api/v1/report` answers `500`.
+
+Live check: a fresh data dir `/tmp/evaudit`, `fleetinv-server` on
+`127.0.0.1:9486` (HTTPS only, so `curl -k`), an admin session and one enrolled
+client cert:
+
+```
+login                                       200   audit_log rows: 1
+blocked INSERT on audit_log, login again    200
+  server log: fleetinv-server: audit write failed (actor=admin action=login_ok): audit blocked
+POST /api/v1/report with the cert           200   {"host":"quiet01","status":"ok"}
+after DROP TABLE hosts (child rows cleared)
+POST /api/v1/report again                   500   {"error":"store failed: no such table: hosts"}
+```
+
+The login kept its `200` while the audit write was blocked, which is the
+intended split: the login itself succeeded, and the failure now appears in the
+log instead of disappearing. The report answered `500` with the read error, so
+no host row was created. This last code path cannot be told apart from the old
+one in a live run (a dropped `hosts` table also fails the `INSERT`), so the
+change rests on the error now coming from the read: the unit tests
+`a_failed_audit_write_is_an_error_not_a_dropped_row` and
+`a_failed_host_read_is_an_error_not_a_new_host` cover both without a server.
+The server was stopped after the check.

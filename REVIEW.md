@@ -583,7 +583,14 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    used `.ok()` and turned a broken read into `401` or `404` — the enrollment
    token, the admin session and the host in `host_detail`; they now share
    `query_one`/`db_row!` and answer `500`, while a missing row keeps its old
-   answer.
+   answer. Two database helpers still hid their errors: `Db::audit` dropped the
+   `INSERT` result, so a failed audit write vanished, and `store_report` looked
+   the host up with `.ok()`, so a broken read meant "new host" inside the ingest
+   transaction. The audit write now prints the cause to the server log with the
+   actor and action (the request keeps its own answer, because the action it
+   audits already happened), and the ingest stops with the read error, so
+   `/api/v1/report` answers `500` instead of creating a row for a host that may
+   already exist.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.
