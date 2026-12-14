@@ -576,7 +576,10 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    failed read, and now returns an error for the second case. The two revoke
    handlers had the same problem on the write side: `.unwrap_or(0)` sent
    `"deleted": 0` / `"updated": 0` for a failed write, which reads as "no such
-   row"; they now answer `500` (`docs/LIVE-VERIFY.md`).
+   row"; they now answer `500` (`docs/LIVE-VERIFY.md`). Enrollment, login and
+   logout still used `let _ = conn.execute(...)`; they now answer `500` too, and
+   enrollment writes the token and the cert row in one immediate transaction, so
+   a failure leaves the token unused instead of burning it.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

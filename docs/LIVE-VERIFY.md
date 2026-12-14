@@ -853,3 +853,33 @@ A failed write returns before the audit call, so no `token_revoked` or
 `a_failed_write_is_an_error_not_zero_rows` covers the helper without a server:
 a delete that matches nothing is `Ok(0)`, a missing table is `Err`. The server
 was stopped after the check.
+
+### Enroll and login/logout writes, same rule (2026-12-14)
+
+`enroll`, `login` and `logout` used `let _ = conn.execute(...)`, so a failed
+write was silent: enrollment answered `200` with a cert that was never
+recorded, and login handed out a session cookie for a session that does not
+exist. They now go through `db_write!` and answer `500` with the cause.
+Enrollment also does both writes in one immediate transaction, so a failure
+leaves the token unused.
+
+Live check: a fresh data dir `/tmp/evwrite2`, `fleetinv-server` on
+`127.0.0.1:9484` (HTTPS only, so `curl -k`), two enrollment tokens:
+
+```
+login                                         200  {"status":"ok",...}
+enroll with token 1                           200  (certificate body)
+drop client_certs, enroll with token 2        500  {"error":"could not write the database: no such table: client_certs"}
+  enrollment_tokens rows after that            [('t1', used, 'quiet01'), ('t2', NULL, NULL)]
+block DELETE on sessions with a trigger, logout  500  {"error":"could not write the database: write blocked"}
+logout again, trigger dropped                 200  {"status":"ok"}
+drop sessions, login                          500
+```
+
+The `t2` row is still unused, which shows the transaction rolled the token
+update back when the cert insert failed. The logout failure path was forced
+with `CREATE TRIGGER no_delete BEFORE DELETE ON sessions … RAISE(ABORT, …)`,
+because a dropped `sessions` table fails the session read first and logout
+then answers `200` to clear a cookie for a session that cannot exist. The
+successful paths answer the same as before. The server was stopped after the
+check.
