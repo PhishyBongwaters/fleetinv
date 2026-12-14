@@ -573,7 +573,10 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    handlers did the same `.unwrap().filter_map(|r| r.ok())` and sent a shorter
    or empty list on failure; they now share `query_rows`/`db_rows!` and answer
    `500`. `latest_report_meta` also returned `None` for "no report" and for a
-   failed read, and now returns an error for the second case.
+   failed read, and now returns an error for the second case. The two revoke
+   handlers had the same problem on the write side: `.unwrap_or(0)` sent
+   `"deleted": 0` / `"updated": 0` for a failed write, which reads as "no such
+   row"; they now answer `500` (`docs/LIVE-VERIFY.md`).
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

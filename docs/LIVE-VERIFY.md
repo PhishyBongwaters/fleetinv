@@ -823,3 +823,33 @@ capture of its own. Test `a_failed_row_read_is_an_error_not_an_empty_list`
 covers the helper: an empty table gives an empty list, a missing table gives an
 error, and a row that does not decode gives an error instead of one fewer row.
 The server was stopped after the check.
+
+### The revoke writes, same rule (2026-12-14)
+
+`revoke_token` and `revoke_cert` ended in `.unwrap_or(0)`, so a failed write
+went out as `200` with `"deleted": 0` / `"updated": 0` — the same body as "no
+such token or cert". They now go through `execute_write` and the `db_write!`
+macro and answer `500` with the cause; a write that changes no row is still
+`200` with `0`, because that is the truth.
+
+Live check: a fresh data dir `/tmp/evwrite`, `fleetinv-server` on
+`127.0.0.1:9483` (HTTPS only, so `curl -k`), admin session, one enrollment
+token and one `client_certs` row:
+
+```
+revoke token id=1         200  {"deleted":1,"status":"ok"}
+revoke cert ff00          200  {"status":"ok","updated":1}
+revoke token id=1 again   200  {"deleted":0,"status":"ok"}
+
+after DROP TABLE enrollment_tokens
+  revoke token id=1       500  {"error":"could not write the database: no such table: enrollment_tokens"}
+
+after DROP TABLE client_certs
+  revoke cert ff00        500  {"error":"could not write the database: no such table: client_certs"}
+```
+
+A failed write returns before the audit call, so no `token_revoked` or
+`cert_revoked` row is written for it. Test
+`a_failed_write_is_an_error_not_zero_rows` covers the helper without a server:
+a delete that matches nothing is `Ok(0)`, a missing table is `Err`. The server
+was stopped after the check.

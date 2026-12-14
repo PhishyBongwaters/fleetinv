@@ -293,7 +293,9 @@ Versioned REST under `/api/v1`:
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
   A read that fails answers `500` with the cause; it is never sent as an
-  empty or short list, because that is the answer for "no rows".
+  empty or short list, because that is the answer for "no rows". A write that
+  fails answers `500` too; it is never sent as `"deleted": 0` or `"updated": 0`,
+  because that is the answer for "no such row".
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
 - `GET /api/v1/health` — no auth.
 
