@@ -290,6 +290,14 @@ Versioned REST under `/api/v1`:
   first, default 100, max 1000; `404` for a host that is not in the table,
   `500` if the change history cannot be read — never `200` with `[]` for
   either case, because that is the answer for a host with no changes),
+  `GET /api/v1/events?from=&to=&kind=&event=&q=&limit=` (the same change
+  events for the whole fleet, newest first, each row with its hostname:
+  `from` and `to` are RFC 3339 timestamps compared as strings, `kind` is
+  `software` or `patch`, `event` is `added`, `removed` or `version_changed`,
+  `q` is a case-insensitive substring of the package or patch id, and `limit`
+  defaults to 200 with a maximum of 1000; a `from` or `to` that is not a
+  timestamp, or an unknown `kind` or `event`, answers `400` with the reason,
+  so a typo cannot be mistaken for "no changes"),
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
   A read that fails answers `500` with the cause; it is never sent as an
@@ -342,7 +350,8 @@ secret scan or has an unsupported version.
 
 ## 12. Web UI
 
-Dashboard, host list/detail, per-host change history, fleet-wide software
+Dashboard, host list/detail, per-host and fleet-wide change history (a date
+range, the kind of change and a package name filter), fleet-wide software
 search, patch-status views, enrollment-token admin, client-cert list/revoke,
 audit view, CSV export. Read-only except token management.
 

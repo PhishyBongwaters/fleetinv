@@ -1129,3 +1129,38 @@ rows cannot show, and one label/colour helper per cell). The build was run
 again, the page reloaded and the picker used with the keyboard: the History tab
 opened on `db01` with `No change events for this host yet.`, and choosing `web01`
 listed the same five rows. The server was stopped after that second run.
+
+### Fleet-wide change events (2026-12-14)
+
+The history endpoint took one hostname, so "which hosts gained or lost a package
+this week" needed one request per host. `GET /api/v1/events` now answers it with
+`from`, `to`, `kind`, `event`, `q` and `limit` filters (`Db::fleet_events`, one
+statement over `software_events` and `patch_events` joined to `hosts`). The
+History tab has a scope picker: "One host" as before, and "All hosts" with a
+from/to date range, a kind of change and a name box, which shows the hostname as
+the first column.
+
+Tests: `cargo test -p fleetinv-server` => 24 passed, including
+`fleet_events_filters_across_hosts`, which filters by kind, by id substring and
+by event, shows that a range with nothing in it is an empty list and not an
+error, and that a dropped table is an `Err`.
+
+Check: the server ran on `127.0.0.1:9493` over the two-host data dir with six
+event rows (five on `web01`, one seeded `nginx` row on `db01`):
+
+```
+all events, 2026-12-01..2026-12-31   6 events, each with hostname
+event=removed                       1 event (web01 openssl 3.0.16, dpkg)
+kind=patch                          1 event (web01 curl apt, 8.14.1-2 -> 8.14.2-1)
+q=curl                              2 events (web01 curl, software and patch)
+range 2025-01-01..2025-01-02        {"events":[]}
+from=yesterday                      400 "from must be an RFC 3339 timestamp, ..."
+kind=driver                         400 "kind must be software or patch"
+no session cookie                   401 {"error":"not logged in"}
+```
+
+The tab was then checked in the browser: sign in, History, scope "All hosts",
+dates 2026-12-08 to 2026-12-14, "Any change" => 6 rows with `web01` and `db01` in
+the Host column, newest first. Choosing "Removed" reloaded on its own and left
+one row (`web01`, openssl, 3.0.16). The browser console held no errors. The
+server and the throwaway HTTP front were stopped after the check.
