@@ -168,13 +168,6 @@ where
     rows.collect()
 }
 
-/// The one 500 a failed database call answers on an admin route (§9). `verb` is
-/// "read" or "write", so the cause says what failed. The caller already holds
-/// an admin session, so the cause may name tables and columns.
-fn db_error(verb: &str, e: &rusqlite::Error) -> Response {
-    err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not {verb} the database: {e}"))
-}
-
 /// The 500 a failure answers on a route with no admin session (`/api/v1/enroll`,
 /// the admin login, `/api/v1/report`). `what` names the step, e.g. "database
 /// read". The cause goes to the server log and the caller gets one fixed
@@ -185,11 +178,15 @@ fn public_error(what: &str, e: &dyn std::fmt::Display) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, "server error, try again later")
 }
 
-/// The shared 500 arm of the three macros below. `db_fail!("read", e)` expands
-/// to a `return` of that response, so the caller uses it as a match arm.
+/// The shared 500 arm of the three macros below, for an admin route (§9): the
+/// caller already holds a session, so the cause may name tables and columns.
+/// `db_fail!("read", e)` expands to a `return` of that response.
 macro_rules! db_fail {
     ($verb:literal, $e:expr) => {
-        return db_error($verb, &$e)
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not {} the database: {}", $verb, $e),
+        )
     };
 }
 
@@ -229,8 +226,15 @@ macro_rules! db_write {
 
 /// One request's database connection (§5.2). An open failure is a 500 from the
 /// handler, not a panic: the database file can disappear while the server runs.
-/// Use as `let conn = db_conn!(state);`.
+/// Use `db_conn!(state)` on an admin route, which keeps the cause, and
+/// `db_conn!(state, public)` where it goes to the log instead.
 macro_rules! db_conn {
+    ($state:expr, public) => {
+        match $state.db.conn() {
+            Ok(c) => c,
+            Err(e) => return public_error("database open", &e),
+        }
+    };
     ($state:expr) => {
         match $state.db.conn() {
             Ok(c) => c,
@@ -251,15 +255,15 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, 
         }));
     let Some(token) = token else { return Err(err(StatusCode::UNAUTHORIZED, "not logged in")); };
     let hash = sha256_hex(&token);
-    let conn = state.db.conn().map_err(|e| {
-        err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database unavailable: {e}"))
-    })?;
-    // A broken read is a 500, not "not logged in": the caller must not re-login
+    // No session is verified yet, so these two failures follow the public rule:
+    // the cause goes to the log, the caller gets the fixed message. A broken
+    // read is still a 500, not "not logged in", so the caller does not re-login
     // or drop its cookie because the database failed.
+    let conn = state.db.conn().map_err(|e| public_error("database open", &e))?;
     let row: Option<(String, String)> = (&conn).query_row(
         "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
         params![hash], |r| Ok((r.get(0)?, r.get(1)?))).optional()
-        .map_err(|e| db_error("read", &e))?;
+        .map_err(|e| public_error("database read", &e))?;
     match row {
         Some((user, exp)) if exp > fleetinv_common::utc_now() => Ok(user),
         _ => Err(err(StatusCode::UNAUTHORIZED, "session expired or invalid")),
@@ -298,7 +302,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     let ip = source_ip(&headers, Some(ConnectInfo(addr)), state.trust_proxy);
     let hash = sha256_hex(&req.token);
     let row: Option<(i64, String, String)> = {
-        let conn = db_conn!(state);
+        let conn = db_conn!(state, public);
         let found = (&conn).query_row(
             "SELECT id, expires_at, used_at FROM enrollment_tokens WHERE token_hash = ?1",
             params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
@@ -323,7 +327,7 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
         Err(e) => return public_error("cert issuance", &e),
     };
     {
-        let mut conn = db_conn!(state);
+        let mut conn = db_conn!(state, public);
         if let Err(r) = record_enrollment(&mut conn, id, &hostname, &issued) { return r; }
     }
     state.db.audit("enroll", "enroll_ok", &format!("host={hostname} fingerprint={}", issued.fingerprint_sha256), Some(&ip));
@@ -406,7 +410,7 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
     let token = random_token();
     let expires = (chrono::Utc::now() + chrono::Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
-        let conn = db_conn!(state);
+        let conn = db_conn!(state, public);
         let written = (&conn).execute(
             "INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
             params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
