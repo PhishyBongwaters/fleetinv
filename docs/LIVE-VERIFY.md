@@ -937,13 +937,14 @@ blocked INSERT on audit_log, login again    200
   server log: fleetinv-server: audit write failed (actor=admin action=login_ok): audit blocked
 POST /api/v1/report with the cert           200   {"host":"quiet01","status":"ok"}
 after DROP TABLE hosts (child rows cleared)
-POST /api/v1/report again                   500   {"error":"store failed: no such table: hosts"}
+POST /api/v1/report again                   500   {"error":"server error, try again later"}
 ```
 
 The login kept its `200` while the audit write was blocked, which is the
 intended split: the login itself succeeded, and the failure now appears in the
-log instead of disappearing. The report answered `500` with the read error, so
-no host row was created. This last code path cannot be told apart from the old
+log instead of disappearing. The report answered `500`; the read error is in the
+server log now, not the body (the last section below explains why), so no host
+row was created. This last code path cannot be told apart from the old
 one in a live run (a dropped `hosts` table also fails the `INSERT`), so the
 change rests on the error now coming from the read: the unit tests
 `a_failed_audit_write_is_an_error_not_a_dropped_row` and
@@ -987,3 +988,33 @@ fleetinv-server: database write failed (public route): no such table: sessions
 Test `a_public_route_does_not_leak_the_database_error` checks the response body
 of the public 500: it holds the fixed message and not the table name from the
 error. The server was stopped after the check.
+
+### The report ingest, same rule (2026-12-14)
+
+`/api/v1/report` answers any enrolled agent, not an admin. Its failed ingest
+still sent `store failed: <cause>`, so an agent could read table names from the
+reply. It now answers the same generic `500` as the other non-admin routes,
+`server error, try again later`, and the cause goes to the server log. The
+successful path is unchanged.
+
+Live check: a fresh data dir `/tmp/evreport`, `fleetinv-server` on
+`127.0.0.1:9490` (HTTPS only, so `curl -k`), one enrolled client cert:
+
+```
+report                                      200  {"host":"quiet01","status":"ok"}
+
+after clearing the child rows and DROP TABLE hosts
+report                                      500  {"error":"server error, try again later"}
+```
+
+The server log held the cause:
+
+```
+fleetinv-server: database write failed (public route): no such table: hosts
+```
+
+`public_error` now takes any error that can be printed, because the ingest
+returns `anyhow::Error` and not a `rusqlite::Error`. Test
+`a_public_route_does_not_leak_the_database_error` covers both: the body of a
+`rusqlite::Error` case and of an `anyhow::Error` case holds no table name. The
+server was stopped after the check.

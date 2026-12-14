@@ -593,7 +593,9 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    cause, one `query_rows`, no wrapper functions) and split by route: a route
    with no admin session (`/enroll`, the admin login) answers a generic `500`
    and logs the cause, so an anonymous caller cannot learn table names from the
-   reply; admin routes keep the cause.
+   reply; admin routes keep the cause. `/api/v1/report` joined that set: its
+   `store failed: <cause>` body went to any enrolled agent, and it now answers
+   the same generic `500` with the cause in the server log.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

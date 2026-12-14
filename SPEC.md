@@ -305,9 +305,10 @@ Versioned REST under `/api/v1`:
   instead of treating the host as new. An audit write that fails is printed to
   the server log with its actor and action and does not change the handler's
   answer: the action it records already happened. A route with no admin session
-  (`/api/v1/enroll`, the admin login) answers a generic `500` — `server error,
-  try again later` — and prints the cause to the server log, so a public reply
-  never names tables or columns. Admin routes keep the cause in the body.
+  (`/api/v1/enroll`, the admin login, `/api/v1/report`) answers a generic `500`
+  — `server error, try again later` — and prints the cause to the server log, so
+  a reply to an agent or an anonymous caller never names tables or columns.
+  Admin routes keep the cause in the body.
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
 - `GET /api/v1/health` — no auth.
 
