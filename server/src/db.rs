@@ -333,6 +333,31 @@ fn write_audit(conn: &Connection, actor: &str, action: &str, detail: &str,
     Ok(())
 }
 
+/// One change between two reports. `kind` is "software" or "patch". `at` is
+/// UTC with whole seconds, so a string comparison of `at` is a time comparison.
+#[derive(Debug, Clone)]
+pub struct ChangeEvent {
+    pub kind: String,
+    pub id: String,
+    pub source: String,
+    pub event: String,
+    pub from_version: Option<String>,
+    pub to_version: Option<String>,
+    pub at: String,
+    pub report_id: i64,
+}
+
+/// Both event tables as one stream, with the same column names in both halves.
+/// The per-host read filters this by `host_id`, the fleet read joins it to
+/// `hosts` and filters by time, kind, change and name — so the two queries
+/// share one definition of "a change event" and the filters exist only once.
+const EVENTS_SQL: &str = "\
+    SELECT host_id, 'software' AS kind, package_id AS id, source, event, from_version, to_version, at, report_id
+    FROM software_events
+    UNION ALL
+    SELECT host_id, 'patch' AS kind, patch_id AS id, source, event, from_version, to_version, at, report_id
+    FROM patch_events";
+
 impl Db {
     /// A connection for one request (§5.2). It is held only by that request, so
     /// reads never queue behind an ingest write; a pooled one is reused instead
@@ -556,85 +581,66 @@ impl Db {
         })
     }
 
-    /// Change events for one host, newest first. A row is
-    /// (kind, id, source, event, from_version, to_version, at, report_id), and
-    /// kind is "software" or "patch".
+    /// Change events for one host, newest first.
     ///
     /// `Ok(None)` means the host is not in the table, so the caller can answer
     /// 404. A query that fails is an `Err`, never an empty list: "no changes"
     /// and "the read broke" must not give the same answer.
-    pub fn events_for_host(&self, hostname: &str, limit: i64)
-        -> Result<Option<Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)>>>
-    {
+    pub fn events_for_host(&self, hostname: &str, limit: i64) -> Result<Option<Vec<ChangeEvent>>> {
         let conn = self.conn()?;
         let host_id: Option<i64> = conn.query_row(
             "SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0))
             .optional()?;
         let Some(host_id) = host_id else { return Ok(None); };
-        let mut rows: Vec<(String, String, String, String, Option<String>, Option<String>, String, i64, i64)> = Vec::new();
-        // Both event tables have the same shape: only the kind and the id column differ.
-        for (table, kind, id_column) in [
-            ("software_events", "software", "package_id"),
-            ("patch_events", "patch", "patch_id"),
-        ] {
-            let sql = format!(
-                "SELECT '{kind}', {id_column}, source, event, from_version, to_version, at, report_id, id \
-                 FROM {table} WHERE host_id = ?1");
-            let mut stmt = conn.prepare(&sql)?;
-            let mapped = stmt.query_map(params![host_id], |r| Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
-            )))?;
-            for row in mapped { rows.push(row?); }
-        }
-        rows.sort_by(|a, b| b.7.cmp(&a.7).then(b.8.cmp(&a.8)));
-        Ok(Some(rows.into_iter().take(limit.max(1) as usize)
-            .map(|(k, id, src, ev, fv, tv, at, rid, _)| (k, id, src, ev, fv, tv, at, rid))
-            .collect()))
+        let sql = format!(
+            "SELECT kind, id, source, event, from_version, to_version, at, report_id \
+             FROM ({EVENTS_SQL}) WHERE host_id = ?1 \
+             ORDER BY at DESC, report_id DESC LIMIT ?2");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![host_id, limit.max(1)], |r| event_from_row(r, 0))?;
+        Ok(Some(rows.collect::<rusqlite::Result<Vec<_>>>()?))
     }
 
-    /// Change events for the whole fleet, newest first. A row is
-    /// (hostname, kind, id, source, event, from_version, to_version, at,
-    /// report_id).
+    /// Change events for the whole fleet, newest first, each with its hostname.
     ///
-    /// Every filter is optional. `from` and `to` are RFC 3339 timestamps
-    /// compared as strings, `kind` is "software" or "patch", `event` is
-    /// "added", "removed" or "version_changed", and `like` is a lower-case
-    /// `%term%` pattern for the package or patch id. A failed read is an `Err`,
-    /// never an empty list.
+    /// Every filter is optional. `from` and `to` are normalised by the handler
+    /// to UTC with whole seconds, which is how `at` is stored, so they compare
+    /// as strings; `kind` is "software" or "patch", `event` is "added",
+    /// "removed" or "version_changed", and `like` is a lower-case `%term%`
+    /// pattern for the package or patch id. A failed read is an `Err`, never an
+    /// empty list.
     pub fn fleet_events(&self, from: Option<&str>, to: Option<&str>, kind: Option<&str>,
                         event: Option<&str>, like: Option<&str>, limit: i64)
-        -> Result<Vec<(String, String, String, String, String, Option<String>, Option<String>, String, i64)>>
+        -> Result<Vec<(String, ChangeEvent)>>
     {
         let conn = self.conn()?;
-        // One statement for both tables: the shape is the same, only the id
-        // column and the kind tag differ. SQLite orders a compound SELECT by
-        // output position, so `ORDER BY 8` is `at`.
-        let sql = "\
-            SELECT h.hostname, 'software', e.package_id, e.source, e.event, e.from_version, e.to_version, e.at, e.report_id
-            FROM software_events e JOIN hosts h ON h.id = e.host_id
-            WHERE (?1 IS NULL OR e.at >= ?1) AND (?2 IS NULL OR e.at <= ?2)
-              AND (?3 IS NULL OR ?3 = 'software') AND (?4 IS NULL OR e.event = ?4)
-              AND (?5 IS NULL OR lower(e.package_id) LIKE ?5)
-            UNION ALL
-            SELECT h.hostname, 'patch', e.patch_id, e.source, e.event, e.from_version, e.to_version, e.at, e.report_id
-            FROM patch_events e JOIN hosts h ON h.id = e.host_id
-            WHERE (?1 IS NULL OR e.at >= ?1) AND (?2 IS NULL OR e.at <= ?2)
-              AND (?3 IS NULL OR ?3 = 'patch') AND (?4 IS NULL OR e.event = ?4)
-              AND (?5 IS NULL OR lower(e.patch_id) LIKE ?5)
-            ORDER BY 8 DESC, 1, 2, 3
-            LIMIT ?6";
-        let mut stmt = conn.prepare(sql)?;
-        let mapped = stmt.query_map(params![from, to, kind, event, like, limit.max(1)], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?, r.get::<_, i64>(8)?,
-        )))?;
-        let mut rows = Vec::new();
-        for row in mapped { rows.push(row?); }
-        Ok(rows)
+        let sql = format!(
+            "SELECT h.hostname, e.kind, e.id, e.source, e.event, e.from_version, e.to_version, e.at, e.report_id \
+             FROM ({EVENTS_SQL}) e JOIN hosts h ON h.id = e.host_id \
+             WHERE (?1 IS NULL OR e.at >= ?1) AND (?2 IS NULL OR e.at <= ?2) \
+               AND (?3 IS NULL OR e.kind = ?3) AND (?4 IS NULL OR e.event = ?4) \
+               AND (?5 IS NULL OR lower(e.id) LIKE ?5) \
+             ORDER BY e.at DESC, h.hostname, e.kind, e.id LIMIT ?6");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![from, to, kind, event, like, limit.max(1)],
+            |r| Ok((r.get(0)?, event_from_row(r, 1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+/// Read one `ChangeEvent` from a row that starts at column `first`. The
+/// per-host query starts at 0, the fleet query has the hostname at 0.
+fn event_from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<ChangeEvent> {
+    Ok(ChangeEvent {
+        kind: r.get(first)?,
+        id: r.get(first + 1)?,
+        source: r.get(first + 2)?,
+        event: r.get(first + 3)?,
+        from_version: r.get(first + 4)?,
+        to_version: r.get(first + 5)?,
+        at: r.get(first + 6)?,
+        report_id: r.get(first + 7)?,
+    })
 }
 
 #[cfg(test)]
@@ -670,7 +676,7 @@ mod tests {
 
     /// The events of a host the test just reported, or a panic that names the
     /// reason: `Err` is a broken read, `None` is a missing host.
-    fn events(db: &Db, hostname: &str) -> Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)> {
+    fn events(db: &Db, hostname: &str) -> Vec<ChangeEvent> {
         db.events_for_host(hostname, 100)
             .expect("the read failed")
             .expect("the host is missing")
@@ -709,15 +715,15 @@ mod tests {
         let all = db.fleet_events(None, None, None, None, None, 100).unwrap();
         assert_eq!(all.len(), 3, "{all:?}");
         assert!(all.iter().any(|r| r.0 == "db01") && all.iter().any(|r| r.0 == "web01"));
-        assert!(all.iter().any(|r| r.1 == "patch"));
+        assert!(all.iter().any(|r| r.1.kind == "patch"));
 
         // One filter at a time: kind, id substring and event.
         let patches = db.fleet_events(None, None, Some("patch"), None, None, 100).unwrap();
         assert_eq!(patches.len(), 1);
-        assert_eq!(patches[0].2, "KB1");
+        assert_eq!(patches[0].1.id, "KB1");
         let curl = db.fleet_events(None, None, None, None, Some("%curl%"), 100).unwrap();
         assert_eq!(curl.len(), 1);
-        assert_eq!(curl[0].2, "curl");
+        assert_eq!(curl[0].1.id, "curl");
         assert_eq!(db.fleet_events(None, None, None, Some("added"), None, 100).unwrap().len(), 3);
 
         // A range that excludes everything is empty, not an error.
@@ -794,7 +800,7 @@ mod tests {
         // First report: everything is "added".
         let ev = events(&db, "web01");
         assert_eq!(ev.len(), 4);
-        assert!(ev.iter().all(|e| e.3 == "added"));
+        assert!(ev.iter().all(|e| e.event == "added"));
 
         // Second report: curl upgraded, openssl removed, git added, vim unchanged.
         let b = test_report(
@@ -806,21 +812,21 @@ mod tests {
         // (curl changed, openssl removed, git added) + 1 patch
         // (curl pending -> installed).
         assert_eq!(ev.len(), 8);
-        let new: Vec<_> = ev.iter().filter(|e| e.7 == 2).collect();
+        let new: Vec<_> = ev.iter().filter(|e| e.report_id == 2).collect();
         assert_eq!(new.len(), 4);
-        let curl = new.iter().find(|e| e.1 == "curl" && e.0 == "software").unwrap();
-        assert_eq!(curl.3, "version_changed");
-        assert_eq!(curl.4.as_deref(), Some("8.14.1"));
-        assert_eq!(curl.5.as_deref(), Some("8.14.2"));
-        assert!(new.iter().any(|e| e.1 == "openssl" && e.3 == "removed"));
-        assert!(new.iter().any(|e| e.1 == "git" && e.3 == "added"));
-        assert!(!new.iter().any(|e| e.1 == "vim"));
+        let curl = new.iter().find(|e| e.id == "curl" && e.kind == "software").unwrap();
+        assert_eq!(curl.event, "version_changed");
+        assert_eq!(curl.from_version.as_deref(), Some("8.14.1"));
+        assert_eq!(curl.to_version.as_deref(), Some("8.14.2"));
+        assert!(new.iter().any(|e| e.id == "openssl" && e.event == "removed"));
+        assert!(new.iter().any(|e| e.id == "git" && e.event == "added"));
+        assert!(!new.iter().any(|e| e.id == "vim"));
 
         // Third report, identical to the second: zero new events.
         db.store_report(&b, None).unwrap();
         let ev = events(&db, "web01");
         assert_eq!(ev.len(), 8);
-        assert!(!ev.iter().any(|e| e.7 == 3));
+        assert!(!ev.iter().any(|e| e.report_id == 3));
     }
 
     #[test]
@@ -839,7 +845,7 @@ mod tests {
         db.store_report(&a, None).unwrap();
         let ev = events(&db, "web01");
         assert_eq!(ev.len(), 1, "duplicate rows must not re-add: {ev:?}");
-        assert_eq!(ev[0].3, "added");
+        assert_eq!(ev[0].event, "added");
 
         let mut b = test_report(&[("curl", "8.14.2")], &[]);
         b.software.push(SoftwareItem {
@@ -850,10 +856,10 @@ mod tests {
         db.store_report(&b, None).unwrap();
         let ev = events(&db, "web01");
         assert_eq!(ev.len(), 2, "one arch bump = one event: {ev:?}");
-        let ch = ev.iter().find(|e| e.7 == 3).unwrap();
-        assert_eq!(ch.3, "version_changed");
-        assert_eq!(ch.4.as_deref(), Some("8.14.1, 8.14.1"));
-        assert_eq!(ch.5.as_deref(), Some("8.14.1, 8.14.2"));
+        let ch = ev.iter().find(|e| e.report_id == 3).unwrap();
+        assert_eq!(ch.event, "version_changed");
+        assert_eq!(ch.from_version.as_deref(), Some("8.14.1, 8.14.1"));
+        assert_eq!(ch.to_version.as_deref(), Some("8.14.1, 8.14.2"));
     }
 
     #[test]

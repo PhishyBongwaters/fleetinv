@@ -590,13 +590,64 @@ async fn host_events(State(state): State<AppState>, headers: HeaderMap,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not read the change history: {e}")),
     };
-    let events: Vec<serde_json::Value> = rows.into_iter()
-        .map(|(kind, id, source, event, from_version, to_version, at, report_id)| serde_json::json!({
-            "kind": kind, "id": id, "source": source, "event": event,
-            "from_version": from_version, "to_version": to_version,
-            "at": at, "report_id": report_id,
-        })).collect();
+    let events: Vec<serde_json::Value> = rows.into_iter().map(event_json).collect();
     Json(serde_json::json!({ "hostname": hostname, "events": events })).into_response()
+}
+
+fn event_json(e: db::ChangeEvent) -> serde_json::Value {
+    serde_json::json!({
+        "kind": e.kind, "id": e.id, "source": e.source, "event": e.event,
+        "from_version": e.from_version, "to_version": e.to_version,
+        "at": e.at, "report_id": e.report_id,
+    })
+}
+
+/// The validated query of `GET /api/v1/events`. `from` and `to` are already in
+/// the shape the rows store (UTC, whole seconds), so the SQL string comparison
+/// is a time comparison.
+#[derive(Debug)]
+struct EventQuery {
+    from: Option<String>,
+    to: Option<String>,
+    kind: Option<String>,
+    event: Option<String>,
+    like: Option<String>,
+    limit: i64,
+}
+
+const KIND_FILTERS: [&str; 2] = ["software", "patch"];
+const CHANGE_FILTERS: [&str; 3] = ["added", "removed", "version_changed"];
+
+/// Read the query string of the fleet endpoint. A bound is normalised to UTC
+/// with whole seconds because the rows store `at` that way and the comparison is
+/// a string one: left as they are, an offset such as `+02:00` would shift the
+/// range. A bound that does not parse, an unknown kind and an unknown change
+/// are all a 400 with the reason, so a typo cannot look like "no changes".
+fn parse_event_query(q: &HashMap<String, String>) -> Result<EventQuery, Response> {
+    let pick = |key: &str| q.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let bound = |key: &str| -> Result<Option<String>, Response> {
+        match pick(key) {
+            None => Ok(None),
+            Some(v) => utc_seconds(&v).map(Some).ok_or_else(|| err(StatusCode::BAD_REQUEST,
+                &format!("{key} must be an RFC 3339 timestamp, e.g. 2026-12-01T00:00:00Z"))),
+        }
+    };
+    let (kind, event) = (pick("kind"), pick("event"));
+    if kind.as_deref().is_some_and(|k| !KIND_FILTERS.contains(&k)) {
+        return Err(err(StatusCode::BAD_REQUEST, "kind must be software or patch"));
+    }
+    if event.as_deref().is_some_and(|e| !CHANGE_FILTERS.contains(&e)) {
+        return Err(err(StatusCode::BAD_REQUEST, "event must be added, removed or version_changed"));
+    }
+    Ok(EventQuery {
+        from: bound("from")?,
+        to: bound("to")?,
+        kind,
+        event,
+        // A case-insensitive substring of the package or patch id.
+        like: pick("q").map(|v| format!("%{}%", v.to_lowercase())),
+        limit: q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200).clamp(1, 1000),
+    })
 }
 
 /// Change events for the whole fleet, filtered by a time range, a kind, an
@@ -605,50 +656,20 @@ async fn host_events(State(state): State<AppState>, headers: HeaderMap,
 async fn fleet_events_view(State(state): State<AppState>, headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
-    let pick = |key: &str| q.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    // Both bounds are normalised to UTC with whole seconds before the query.
-    // The rows store `at` in that shape and the comparison is a string one, so
-    // `2026-12-08T02:00:00+02:00` must become `2026-12-08T00:00:00Z`; left as
-    // they are, an offset would shift the range. A timestamp that does not
-    // parse would also make every comparison wrong, so it is a 400.
-    let mut bounds: [Option<String>; 2] = [None, None];
-    for (i, key) in ["from", "to"].into_iter().enumerate() {
-        if let Some(v) = pick(key) {
-            bounds[i] = match utc_seconds(&v) {
-                Some(v) => Some(v),
-                None => return err(StatusCode::BAD_REQUEST,
-                    &format!("{key} must be an RFC 3339 timestamp, e.g. 2026-12-01T00:00:00Z")),
-            };
-        }
-    }
-    let [from, to] = bounds;
-    let event = pick("event");
-    let kind = pick("kind");
-    if let Some(k) = &kind {
-        if k != "software" && k != "patch" {
-            return err(StatusCode::BAD_REQUEST, "kind must be software or patch");
-        }
-    }
-    if let Some(e) = &event {
-        if !["added", "removed", "version_changed"].contains(&e.as_str()) {
-            return err(StatusCode::BAD_REQUEST, "event must be added, removed or version_changed");
-        }
-    }
-    let like = pick("q").map(|v| format!("%{}%", v.to_lowercase()));
-    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200).clamp(1, 1000);
-    let rows = match state.db.fleet_events(from.as_deref(), to.as_deref(), kind.as_deref(),
-        event.as_deref(), like.as_deref(), limit)
+    let f = match parse_event_query(&q) { Ok(f) => f, Err(r) => return r };
+    let rows = match state.db.fleet_events(f.from.as_deref(), f.to.as_deref(), f.kind.as_deref(),
+        f.event.as_deref(), f.like.as_deref(), f.limit)
     {
         Ok(rows) => rows,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not read the change history: {e}")),
     };
     let events: Vec<serde_json::Value> = rows.into_iter()
-        .map(|(hostname, kind, id, source, event, from_version, to_version, at, report_id)| serde_json::json!({
-            "hostname": hostname, "kind": kind, "id": id, "source": source, "event": event,
-            "from_version": from_version, "to_version": to_version,
-            "at": at, "report_id": report_id,
-        })).collect();
+        .map(|(hostname, e)| {
+            let mut v = event_json(e);
+            v["hostname"] = hostname.into();
+            v
+        }).collect();
     Json(serde_json::json!({ "events": events })).into_response()
 }
 
@@ -963,25 +984,40 @@ mod tests {
         assert!(body.contains("server error"), "the body keeps a generic message: {body}");
     }
 
-    #[test]
-    fn a_timestamp_with_an_offset_is_normalised_before_comparison() {
-        // A row keeps `at` as UTC with whole seconds, the shape `utc_now()` writes.
-        let at = "2026-12-08T00:00:00Z";
-        let raw = "2026-12-08T02:00:00+02:00"; // the same instant, two hours east
+    fn event_query(pairs: &[(&str, &str)]) -> Result<EventQuery, Response> {
+        let q: HashMap<String, String> = pairs.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        parse_event_query(&q)
+    }
 
-        // Compared as raw strings the same instant looks later than the row, so
-        // the row would drop out of a `from` range: that was the bug.
-        assert!(raw > at, "raw strings do not compare as times");
-        assert!(utc_seconds(raw).unwrap() <= at.to_string());
+    #[test]
+    fn an_event_query_normalises_the_bounds_and_rejects_typos() {
+        // A row keeps `at` as UTC with whole seconds, the shape `utc_now()` writes.
+        let at = "2026-12-11T08:00:00Z";
+        // Compared as raw strings, `10:00+02:00` (the same instant) sorts after
+        // `08:00Z`, so the row would drop out of a `from` range: that was the bug.
+        assert!("2026-12-11T10:00:00+02:00" > at, "raw strings do not compare as times");
 
         // One instant, one string, whatever the offset or the fraction.
-        for value in [raw, "2026-12-07T22:00:00-02:00", "2026-12-08T00:00:00Z", "2026-12-08T00:00:00.750Z"] {
-            assert_eq!(utc_seconds(value).as_deref(), Some(at), "{value}");
+        for value in ["2026-12-11T10:00:00+02:00", "2026-12-11T06:00:00-02:00",
+                      "2026-12-11T08:00:00Z", "2026-12-11T08:00:00.750Z"] {
+            assert_eq!(event_query(&[("from", value)]).unwrap().from.as_deref(), Some(at), "{value}");
         }
-        // Values that are not timestamps stay out of the query.
-        assert_eq!(utc_seconds("2026-12-08"), None);
-        assert_eq!(utc_seconds("yesterday"), None);
-        assert_eq!(utc_seconds(""), None);
+
+        // A typo is a 400, not a silently different query.
+        for pairs in [&[("from", "yesterday")][..], &[("to", "2026-12-11")][..],
+                      &[("kind", "driver")][..], &[("event", "upgraded")][..]] {
+            assert_eq!(event_query(pairs).unwrap_err().status(), StatusCode::BAD_REQUEST, "{pairs:?}");
+        }
+
+        // Defaults, clamps and the name pattern.
+        let empty = event_query(&[]).unwrap();
+        assert_eq!(empty.limit, 200);
+        assert!(empty.from.is_none() && empty.to.is_none() && empty.kind.is_none());
+        let wide = event_query(&[("q", " Curl "), ("limit", "99999")]).unwrap();
+        assert_eq!(wide.like.as_deref(), Some("%curl%"));
+        assert_eq!(wide.limit, 1000);
+        assert_eq!(event_query(&[("limit", "0")]).unwrap().limit, 1);
     }
 
     #[test]

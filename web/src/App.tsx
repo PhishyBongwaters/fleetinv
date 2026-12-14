@@ -6,13 +6,9 @@ type Patch = { hostname: string; id: string; title?: string; installed: boolean;
 type Token = { id: number; label: string; created_at: string; expires_at: string; used_at?: string; used_by_hostname?: string }
 type Audit = { at: string; actor: string; action: string; detail: string; source_ip: string }
 type Cert = { fingerprint: string; hostname: string; issued_at: string; expires_at: string; revoked_at?: string }
-type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string }
-type HistoryResponse = { hostname: string; events: ChangeEvent[] }
-type FleetEvent = ChangeEvent & { hostname: string }
-type FleetResponse = { events: FleetEvent[] }
-
-// A row from either endpoint: the fleet one adds the host.
-type HistoryRow = ChangeEvent & { hostname?: string }
+// One change between two reports. The fleet endpoint adds `hostname` to each row.
+type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string; hostname?: string }
+type EventsResponse = { events: ChangeEvent[] }
 
 // `YYYY-MM-DD` for a day counted from today, for the date inputs.
 function dayOffset(days: number) {
@@ -65,7 +61,7 @@ export default function App() {
   const [historyTo, setHistoryTo] = useState(() => dayOffset(0))
   const [historyChange, setHistoryChange] = useState('')
   const [historyName, setHistoryName] = useState('')
-  const [history, setHistory] = useState<HistoryRow[] | null>(null)
+  const [history, setHistory] = useState<ChangeEvent[] | null>(null)
   const [historyErr, setHistoryErr] = useState('')
 
   async function login(e: React.FormEvent) {
@@ -115,10 +111,10 @@ export default function App() {
         })
         if (historyChange) qs.set('event', historyChange)
         if (historyName.trim()) qs.set('q', historyName.trim())
-        const r: FleetResponse = await api(`/api/v1/events?${qs}`)
+        const r: EventsResponse = await api(`/api/v1/events?${qs}`)
         setHistory(r.events)
       } else {
-        const r: HistoryResponse = await api(`/api/v1/hosts/${encodeURIComponent(historyTarget)}/events?limit=200`)
+        const r: EventsResponse = await api(`/api/v1/hosts/${encodeURIComponent(historyTarget)}/events?limit=200`)
         setHistory(r.events)
       }
     } catch (e) {
