@@ -1170,7 +1170,7 @@ range: `2026-12-11T10:00:00+02:00` is `08:00Z`, but as a string it sorts after
 `2026-12-11T08:00:00Z`, so the row at that time dropped out of a `from` range
 and an early `to` still kept it. `utc_seconds()` now parses the bound and writes
 it back as `to_rfc3339_opts(SecondsFormat::Secs, true)`, the shape the rows
-store. Test: `a_timestamp_with_an_offset_is_normalised_before_comparison` shows
+store. Test: `an_event_query_normalises_the_bounds_and_rejects_typos` shows
 that the raw string sorts later, that `+02:00`, `-02:00`, `Z` and a `.750`
 fraction all give one string, and that a bare date is not a timestamp. Live
 check on the same data, with `%2B` for the plus sign:
@@ -1185,3 +1185,40 @@ from 2026-12-11T10:00:00+02:00 (bare +)     400, because `+` is a space in a que
 ```
 
 `cargo test -p fleetinv-server` => 25 passed.
+
+### Review pass on the fleet events code (2026-12-14)
+
+Three pieces carried weight badly, so they are simpler now:
+
+- The fleet read repeated its five filters and its `ORDER BY` in both halves of a
+  `UNION ALL`. Both queries now read one shared stream, `EVENTS_SQL`, which
+  aliases the columns of the two tables to the same names; the per-host query
+  adds `WHERE host_id = ?1`, the fleet query joins that stream to `hosts` and
+  writes the filters once (`WHERE (?1 IS NULL OR e.at >= ?1) ...`).
+- Both reads returned anonymous tuples — eight and nine unnamed `String`s, where
+  swapping two of them still compiles. They return `db::ChangeEvent` now, and
+  the fleet read returns `(hostname, ChangeEvent)`. One `event_from_row()` and
+  one `event_json()` decode and render it, so the JSON keys exist in one place.
+- The handler validated and normalised in the middle of its own body, which
+  could not be tested without a server. `parse_event_query()` returns an
+  `EventQuery` (bounds already in UTC seconds, the `%term%` pattern, the clamped
+  limit) or a ready 400, so the handler is: check the session, parse, read,
+  answer.
+
+The web types went from four (`ChangeEvent`, `HistoryResponse`, `FleetEvent`,
+`FleetResponse`, `HistoryRow`) to two: `ChangeEvent` with an optional
+`hostname`, and `EventsResponse`, used by both endpoints. That edit is types
+only; `npm run build` passes and I did not open the browser again for it.
+
+Check: `cargo test -p fleetinv-server` => 25 passed. The server was run again on
+`127.0.0.1:9493` and the answers compared with the earlier run:
+
+```
+fleet, 2026-12-01..2026-12-31   same 6 events, each with its hostname
+event=removed, kind=patch, q=CURL   same single rows (q is case-insensitive)
+from=to=2026-12-11T10:00:00+02:00   the db01 row at 08:00Z, so the normalisation holds
+from=yesterday                  400 with the reason
+limit=0                         one row (the clamp is 1)
+per-host /api/v1/hosts/web01/events?limit=2   2 rows, no hostname in the rows
+unknown host                    404
+```
