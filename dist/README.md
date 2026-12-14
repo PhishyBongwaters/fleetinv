@@ -38,6 +38,23 @@ For a binary with the CA baked in, build per fleet:
 
 ## How they were built
 
+Run this from the repo root. It builds both binaries, checks them,
+and writes `SHA256SUMS`:
+
+```bash
+./deploy/build-dist-agents.sh
+```
+
+The script needs `cargo`, both Rust targets (`rustup target add
+x86_64-unknown-linux-musl x86_64-pc-windows-gnu`), a musl C compiler
+(`x86_64-linux-musl-gcc` or `musl-gcc`) and `x86_64-w64-mingw32-gcc`.
+If one is missing it stops and says which one. It also checks the
+result: the Linux file must be statically linked and must run
+(`--version`), and the Windows file must be a PE32+ executable. If a
+build fails, the old files in `dist/` stay as they are.
+
+The manual commands are below, for reference.
+
 Toolchain: rustc 1.100.1. Windows target: `x86_64-pc-windows-gnu`
 with GCC 13 (MinGW-w64, posix threads). Linux target:
 `x86_64-unknown-linux-musl` with musl 1.2.4, so the result is
