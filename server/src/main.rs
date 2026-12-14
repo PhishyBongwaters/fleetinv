@@ -154,6 +154,36 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
+/// Collect every row of one query. A failed prepare, query or row decode is an
+/// `Err`, so the handler answers 500 instead of sending a short list: a broken
+/// read must not look like "no rows" (§1, the `/events` lesson).
+fn query_rows<T, P, F>(conn: &rusqlite::Connection, sql: &str, params: P, map: F)
+    -> std::result::Result<Vec<T>, rusqlite::Error>
+where
+    P: rusqlite::Params,
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    let mut out = Vec::new();
+    for row in rows { out.push(row?); }
+    Ok(out)
+}
+
+/// Rows for a handler: a read that fails answers 500, never a short list.
+/// Use as `let rows = db_rows!(conn, SQL, params![x], |r| Ok(json!({..})));`.
+macro_rules! db_rows {
+    ($conn:expr, $sql:expr, $params:expr, $map:expr) => {
+        match query_rows(&$conn, $sql, $params, $map) {
+            Ok(rows) => rows,
+            Err(e) => return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not read the database: {e}"),
+            ),
+        }
+    };
+}
+
 /// One request's database connection (§5.2). An open failure is a 500 from the
 /// handler, not a panic: the database file can disappear while the server runs.
 /// Use as `let conn = db_conn!(state);`.
@@ -345,9 +375,8 @@ async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<TokenRow> = {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare("SELECT id, label, created_at, expires_at, used_at, used_by_hostname FROM enrollment_tokens ORDER BY id DESC").unwrap();
-        stmt.query_map([], |r| Ok(TokenRow { id: r.get(0)?, label: r.get(1)?, created_at: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by_hostname: r.get(5)? }))
-            .unwrap().filter_map(|r| r.ok()).collect()
+        db_rows!(conn, "SELECT id, label, created_at, expires_at, used_at, used_by_hostname FROM enrollment_tokens ORDER BY id DESC", [],
+            |r| Ok(TokenRow { id: r.get(0)?, label: r.get(1)?, created_at: r.get(2)?, expires_at: r.get(3)?, used_at: r.get(4)?, used_by_hostname: r.get(5)? }))
     };
     Json(rows).into_response()
 }
@@ -384,13 +413,12 @@ async fn list_certs(State(state): State<AppState>, headers: HeaderMap) -> Respon
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare("SELECT fingerprint_sha256, serial_hex, hostname, issued_at, expires_at, revoked_at, revoked_reason FROM client_certs ORDER BY issued_at DESC").unwrap();
-        stmt.query_map([], |r| Ok(serde_json::json!({
+        db_rows!(conn, "SELECT fingerprint_sha256, serial_hex, hostname, issued_at, expires_at, revoked_at, revoked_reason FROM client_certs ORDER BY issued_at DESC", [], |r| Ok(serde_json::json!({
             "fingerprint": r.get::<_, String>(0)?, "serial": r.get::<_, String>(1)?,
             "hostname": r.get::<_, String>(2)?, "issued_at": r.get::<_, String>(3)?,
             "expires_at": r.get::<_, String>(4)?, "revoked_at": r.get::<_, Option<String>>(5)?,
             "revoked_reason": r.get::<_, Option<String>>(6)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
+        })))
     };
     Json(rows).into_response()
 }
@@ -409,19 +437,18 @@ async fn list_hosts(State(state): State<AppState>, headers: HeaderMap) -> Respon
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare(
+        db_rows!(conn,
             "SELECT h.hostname, h.os_name, h.os_version, h.arch, h.first_seen, h.last_seen,
                     (SELECT COUNT(*) FROM software s WHERE s.host_id = h.id) AS sw,
                     (SELECT COUNT(*) FROM patches p WHERE p.host_id = h.id) AS pc,
                     (SELECT COUNT(*) FROM patches p WHERE p.host_id = h.id AND p.status = 'pending') AS pending
-             FROM hosts h ORDER BY h.hostname").unwrap();
-        stmt.query_map([], |r| Ok(serde_json::json!({
+             FROM hosts h ORDER BY h.hostname", [], |r| Ok(serde_json::json!({
             "hostname": r.get::<_, String>(0)?, "os_name": r.get::<_, String>(1)?,
             "os_version": r.get::<_, String>(2)?, "arch": r.get::<_, String>(3)?,
             "first_seen": r.get::<_, String>(4)?, "last_seen": r.get::<_, String>(5)?,
             "software_count": r.get::<_, i64>(6)?, "patch_count": r.get::<_, i64>(7)?,
             "pending_patches": r.get::<_, i64>(8)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
+        })))
     };
     Json(rows).into_response()
 }
@@ -431,34 +458,34 @@ async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hos
     let conn = db_conn!(state);
     let host_id: Option<i64> = conn.query_row("SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
     let Some(host_id) = host_id else { return err(StatusCode::NOT_FOUND, "host not found"); };
-    let software: Vec<serde_json::Value> = {
-        let mut stmt = conn.prepare("SELECT name_raw, name_normalized, package_id, version, publisher, install_date, source FROM software WHERE host_id = ?1 ORDER BY name_normalized").unwrap();
-        stmt.query_map(params![host_id], |r| Ok(serde_json::json!({
-            "name_raw": r.get::<_, String>(0)?, "name_normalized": r.get::<_, String>(1)?,
-            "package_id": r.get::<_, String>(2)?, "version": r.get::<_, Option<String>>(3)?,
-            "publisher": r.get::<_, Option<String>>(4)?, "install_date": r.get::<_, Option<String>>(5)?,
-            "source": r.get::<_, String>(6)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
-    };
-    let patches: Vec<serde_json::Value> = {
-        let mut stmt = conn.prepare("SELECT patch_id, title, installed, installed_on, reboot_pending, source, status FROM patches WHERE host_id = ?1 ORDER BY patch_id").unwrap();
-        stmt.query_map(params![host_id], |r| Ok(serde_json::json!({
-            "id": r.get::<_, String>(0)?, "title": r.get::<_, Option<String>>(1)?,
-            "installed": r.get::<_, i64>(2)? != 0, "installed_on": r.get::<_, Option<String>>(3)?,
-            "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
-            "status": r.get::<_, Option<String>>(6)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
-    };
+    let software: Vec<serde_json::Value> = db_rows!(conn,
+        "SELECT name_raw, name_normalized, package_id, version, publisher, install_date, source FROM software WHERE host_id = ?1 ORDER BY name_normalized",
+        params![host_id], |r| Ok(serde_json::json!({
+        "name_raw": r.get::<_, String>(0)?, "name_normalized": r.get::<_, String>(1)?,
+        "package_id": r.get::<_, String>(2)?, "version": r.get::<_, Option<String>>(3)?,
+        "publisher": r.get::<_, Option<String>>(4)?, "install_date": r.get::<_, Option<String>>(5)?,
+        "source": r.get::<_, String>(6)?,
+    })));
+    let patches: Vec<serde_json::Value> = db_rows!(conn,
+        "SELECT patch_id, title, installed, installed_on, reboot_pending, source, status FROM patches WHERE host_id = ?1 ORDER BY patch_id",
+        params![host_id], |r| Ok(serde_json::json!({
+        "id": r.get::<_, String>(0)?, "title": r.get::<_, Option<String>>(1)?,
+        "installed": r.get::<_, i64>(2)? != 0, "installed_on": r.get::<_, Option<String>>(3)?,
+        "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
+        "status": r.get::<_, Option<String>>(6)?,
+    })));
     // §2: the newest report's agent version and collector status map, so the
     // admin can see "snap = ok (0 snaps)" vs "unknown: ..." without running
     // --dry-run on the host. Empty for a host with no report yet.
     let (agent_version, collectors) = match db::latest_report_meta(&conn, host_id) {
-        Some((agent_version, collectors_json, _)) => (
+        Ok(Some((agent_version, collectors_json, _))) => (
             agent_version,
             serde_json::from_str::<BTreeMap<String, String>>(&collectors_json)
                 .unwrap_or_default(),
         ),
-        None => (String::new(), BTreeMap::new()),
+        Ok(None) => (String::new(), BTreeMap::new()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not read the last report: {e}")),
     };
     Json(serde_json::json!({
         "hostname": hostname,
@@ -497,17 +524,16 @@ async fn search_software(State(state): State<AppState>, headers: HeaderMap, Quer
     let like = format!("%{}%", term.to_lowercase());
     let rows: Vec<serde_json::Value> = {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare(
+        db_rows!(conn,
             "SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source
              FROM software s JOIN hosts h ON h.id = s.host_id
              WHERE lower(s.name_normalized) LIKE ?1 OR lower(s.package_id) LIKE ?1
-             ORDER BY s.name_normalized, h.hostname LIMIT 500").unwrap();
-        stmt.query_map(params![like], |r| Ok(serde_json::json!({
+             ORDER BY s.name_normalized, h.hostname LIMIT 500", params![like], |r| Ok(serde_json::json!({
             "hostname": r.get::<_, String>(0)?, "name_raw": r.get::<_, String>(1)?,
             "name_normalized": r.get::<_, String>(2)?, "package_id": r.get::<_, String>(3)?,
             "version": r.get::<_, Option<String>>(4)?, "publisher": r.get::<_, Option<String>>(5)?,
             "source": r.get::<_, String>(6)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
+        })))
     };
     Json(rows).into_response()
 }
@@ -517,26 +543,18 @@ async fn list_patches(State(state): State<AppState>, headers: HeaderMap, Query(q
     let status = q.get("status").cloned();
     let rows: Vec<serde_json::Value> = {
         let conn = db_conn!(state);
-        let mut sql = "SELECT h.hostname, p.patch_id, p.title, p.installed, p.reboot_pending, p.source, p.status FROM patches p JOIN hosts h ON h.id = p.host_id".to_string();
-        if status.is_some() { sql.push_str(" WHERE p.status = ?1"); }
-        sql.push_str(" ORDER BY h.hostname, p.patch_id LIMIT 1000");
-        let mut stmt = conn.prepare(&sql).unwrap();
-        let mapped = if let Some(s) = &status {
-            stmt.query_map(params![s], |r| Ok(serde_json::json!({
-                "hostname": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
-                "title": r.get::<_, Option<String>>(2)?, "installed": r.get::<_, i64>(3)? != 0,
-                "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
-                "status": r.get::<_, Option<String>>(6)?,
-            }))).unwrap().filter_map(|r| r.ok()).collect()
-        } else {
-            stmt.query_map([], |r| Ok(serde_json::json!({
-                "hostname": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
-                "title": r.get::<_, Option<String>>(2)?, "installed": r.get::<_, i64>(3)? != 0,
-                "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
-                "status": r.get::<_, Option<String>>(6)?,
-            }))).unwrap().filter_map(|r| r.ok()).collect()
-        };
-        mapped
+        // One query for both cases: a NULL status means "any". Two copies of the
+        // row mapping used to sit here and could drift apart.
+        db_rows!(conn,
+            "SELECT h.hostname, p.patch_id, p.title, p.installed, p.reboot_pending, p.source, p.status
+             FROM patches p JOIN hosts h ON h.id = p.host_id
+             WHERE (?1 IS NULL OR p.status = ?1)
+             ORDER BY h.hostname, p.patch_id LIMIT 1000", params![status], |r| Ok(serde_json::json!({
+            "hostname": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
+            "title": r.get::<_, Option<String>>(2)?, "installed": r.get::<_, i64>(3)? != 0,
+            "reboot_pending": r.get::<_, i64>(4)? != 0, "source": r.get::<_, String>(5)?,
+            "status": r.get::<_, Option<String>>(6)?,
+        })))
     };
     Json(rows).into_response()
 }
@@ -545,12 +563,11 @@ async fn audit_view(State(state): State<AppState>, headers: HeaderMap) -> Respon
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let rows: Vec<serde_json::Value> = {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare("SELECT at, actor, action, detail, source_ip FROM audit_log ORDER BY id DESC LIMIT 200").unwrap();
-        stmt.query_map([], |r| Ok(serde_json::json!({
+        db_rows!(conn, "SELECT at, actor, action, detail, source_ip FROM audit_log ORDER BY id DESC LIMIT 200", [], |r| Ok(serde_json::json!({
             "at": r.get::<_, String>(0)?, "actor": r.get::<_, String>(1)?,
             "action": r.get::<_, String>(2)?, "detail": r.get::<_, String>(3)?,
             "source_ip": r.get::<_, String>(4)?,
-        }))).unwrap().filter_map(|r| r.ok()).collect()
+        })))
     };
     Json(rows).into_response()
 }
@@ -561,12 +578,13 @@ async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     {
         let conn = db_conn!(state);
-        let mut stmt = conn.prepare("SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized").unwrap();
-        let rows = stmt.query_map([], |r| Ok((
+        let rows: Vec<(String, String, String, String, String, String, String)> = db_rows!(conn,
+            "SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized",
+            [], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?.unwrap_or_default(), r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, String>(6)?,
-        ))).unwrap();
-        for row in rows.flatten() {
+        )));
+        for row in rows {
             out.push_str(&format!("{},{},{},{},{},{},{}\n", esc(&row.0), esc(&row.1), esc(&row.2), esc(&row.3), esc(&row.4), esc(&row.5), esc(&row.6)));
         }
     }
@@ -726,4 +744,32 @@ async fn main() -> Result<()> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::query_rows;
+
+    #[test]
+    fn a_failed_row_read_is_an_error_not_an_empty_list() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (n TEXT NOT NULL)").unwrap();
+
+        // An empty table is an empty list: a real "no rows".
+        let empty: Vec<String> = query_rows(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
+        assert!(empty.is_empty());
+
+        // A query that cannot run is an error, not an empty list.
+        let broken: Result<Vec<String>, _> = query_rows(&conn, "SELECT n FROM missing", [], |r| r.get(0));
+        assert!(broken.is_err(), "a failed prepare must not look like no rows");
+
+        // A row that does not decode is an error too; the old filter_map dropped
+        // it and returned a shorter list without saying so.
+        conn.execute("INSERT INTO t (n) VALUES ('x')", []).unwrap();
+        let undecodable: Result<Vec<i64>, _> = query_rows(&conn, "SELECT n FROM t", [], |r| r.get(0));
+        assert!(undecodable.is_err(), "a bad row must not be dropped silently");
+
+        let ok: Vec<String> = query_rows(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(ok, vec!["x".to_string()]);
+    }
 }

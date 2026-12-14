@@ -310,10 +310,16 @@ pub struct PurgeStats {
 
 /// `(agent_version, collectors_json, received_at)` of the host's newest
 /// report, or `None` when that host has no report yet (§2).
-pub fn latest_report_meta(conn: &Connection, host_id: i64) -> Option<(String, String, String)> {
-    conn.query_row(
+/// The newest report's meta, or `None` when the host has no report yet. A read
+/// that fails is an `Err`: "no report" and "the read broke" are not the same
+/// answer, and the caller must not show an empty collector map for both.
+pub fn latest_report_meta(conn: &Connection, host_id: i64)
+    -> Result<Option<(String, String, String)>>
+{
+    Ok(conn.query_row(
         "SELECT agent_version, collectors_json, received_at FROM reports WHERE host_id = ?1 ORDER BY id DESC LIMIT 1",
-        params![host_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()
+        params![host_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?)
 }
 
 impl Db {
@@ -749,7 +755,8 @@ mod tests {
         let host_id: i64 = conn.query_row(
             "SELECT id FROM hosts WHERE hostname = 'web01'", [], |row| row.get(0)).unwrap();
         let (agent_version, collectors_json, received_at) =
-            latest_report_meta(&conn, host_id).expect("report meta must be stored");
+            latest_report_meta(&conn, host_id).expect("the read failed")
+                .expect("report meta must be stored");
         assert_eq!(agent_version, "1.0.0");
         assert!(!received_at.is_empty());
         let map: std::collections::BTreeMap<String, String> =
@@ -784,7 +791,8 @@ mod tests {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, 3);
         let (agent_version, collectors_json, received_at) =
-            latest_report_meta(&conn, 1).expect("the old report row must survive");
+            latest_report_meta(&conn, 1).expect("the read failed")
+                .expect("the old report row must survive");
         assert_eq!(agent_version, "");
         assert_eq!(collectors_json, "{}");
         assert_eq!(received_at, "2026-12-09T00:00:05Z");
