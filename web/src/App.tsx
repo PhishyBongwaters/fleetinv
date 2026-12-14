@@ -6,11 +6,19 @@ type Patch = { hostname: string; id: string; title?: string; installed: boolean;
 type Token = { id: number; label: string; created_at: string; expires_at: string; used_at?: string; used_by_hostname?: string }
 type Audit = { at: string; actor: string; action: string; detail: string; source_ip: string }
 type Cert = { fingerprint: string; hostname: string; issued_at: string; expires_at: string; revoked_at?: string }
+type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string; report_id: number }
 
 async function api(path: string, init?: RequestInit) {
   const r = await fetch(path, { credentials: 'include', ...init })
   if (r.status === 401) throw new Error('not logged in')
-  if (!r.ok) throw new Error(await r.text())
+  if (!r.ok) {
+    // The server answers {"error": "..."} for a failure; show that message, not
+    // the JSON wrapper.
+    const text = await r.text()
+    let msg = text
+    try { const body = JSON.parse(text); if (typeof body?.error === 'string') msg = body.error } catch { /* not JSON */ }
+    throw new Error(msg)
+  }
   return r.json()
 }
 
@@ -19,7 +27,7 @@ export default function App() {
   const [user, setUser] = useState('')
   const [pass, setPass] = useState('')
   const [err, setErr] = useState('')
-  const [tab, setTab] = useState<'hosts' | 'software' | 'patches' | 'tokens' | 'audit'>('hosts')
+  const [tab, setTab] = useState<'hosts' | 'history' | 'software' | 'patches' | 'tokens' | 'audit'>('hosts')
   const [hosts, setHosts] = useState<Host[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [detail, setDetail] = useState<{ agent_version?: string; collectors?: Record<string, string>; software: Software[]; patches: Patch[] } | null>(null)
@@ -32,6 +40,9 @@ export default function App() {
   const [audit, setAudit] = useState<Audit[]>([])
   const [newToken, setNewToken] = useState('')
   const [tokenLabel, setTokenLabel] = useState('')
+  const [historyHost, setHistoryHost] = useState('')
+  const [history, setHistory] = useState<ChangeEvent[]>([])
+  const [historyErr, setHistoryErr] = useState('')
 
   async function login(e: React.FormEvent) {
     e.preventDefault()
@@ -65,6 +76,23 @@ export default function App() {
   async function revokeToken(id: number) { await api(`/api/v1/admin/tokens/${id}/revoke`, { method: 'POST' }); loadAll() }
   async function revokeCert(fp: string) { await api(`/api/v1/admin/certs/${encodeURIComponent(fp)}/revoke`, { method: 'POST' }); loadAll() }
 
+  async function loadHistory(host: string) {
+    setHistoryErr('')
+    setHistory([])
+    if (!host) return
+    try {
+      const r = await api(`/api/v1/hosts/${encodeURIComponent(host)}/events?limit=200`)
+      setHistory(r.events)
+    } catch (e) {
+      setHistoryErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+  useEffect(() => { if (loggedIn && tab === 'history' && historyHost) loadHistory(historyHost) }, [loggedIn, tab, historyHost])
+  // The host picked in the list is the natural first history pick.
+  useEffect(() => {
+    if (tab === 'history' && !historyHost && hosts.length > 0) setHistoryHost(selected || hosts[0].hostname)
+  }, [tab, hosts, selected, historyHost])
+
   if (!loggedIn) {
     return <main style={{ maxWidth: 420, margin: '80px auto', fontFamily: 'system-ui, sans-serif' }}>
       <h1>fleetinv</h1>
@@ -88,7 +116,7 @@ export default function App() {
       <span>{hosts.length} host(s) · {pendingTotal} pending patch(es) · {unknownPatches} unknown · <a href="/api/v1/export.csv">CSV export</a> · <button onClick={async () => { await api('/api/v1/admin/logout', { method: 'POST' }); setLoggedIn(false) }}>Sign out</button></span>
     </header>
     <nav style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-      {(['hosts', 'software', 'patches', 'tokens', 'audit'] as const).map(t => (
+      {(['hosts', 'history', 'software', 'patches', 'tokens', 'audit'] as const).map(t => (
         <button key={t} onClick={() => setTab(t)} style={{ fontWeight: tab === t ? 'bold' : 'normal', textTransform: 'capitalize' }}>{t}</button>
       ))}
       <button onClick={loadAll}>Refresh</button>
@@ -106,7 +134,7 @@ export default function App() {
       </table>
       {hosts.length === 0 && <p>No hosts yet. Create an enrollment token (Tokens tab), copy it to a host, and run the agent with <code>--enroll</code>.</p>}
       {selected && detail && <section>
-        <h2>{selected}</h2>
+        <h2>{selected} <button onClick={() => { setHistoryHost(selected); setTab('history') }}>Show history</button></h2>
         <p style={{ color: '#555', fontSize: 13 }}>Agent version: {detail.agent_version || 'not reported'}</p>
         <h3>Collector status</h3>
         <p style={{ color: '#555', fontSize: 13 }}>
@@ -168,6 +196,39 @@ export default function App() {
         <thead><tr><th align="left">Host</th><th align="left">Issued</th><th align="left">Expires (90d)</th><th align="left">Revoked</th><th></th></tr></thead>
         <tbody>{certs.map(c => <tr key={c.fingerprint}><td>{c.hostname}</td><td>{c.issued_at}</td><td>{c.expires_at}</td><td>{c.revoked_at || '—'}</td><td>{!c.revoked_at && <button onClick={() => revokeCert(c.fingerprint)}>Revoke</button>}</td></tr>)}</tbody>
       </table>
+    </>}
+
+    {tab === 'history' && <>
+      <h2>Change history</h2>
+      <p style={{ color: '#555', fontSize: 13 }}>
+        One row per change between two reports: a package or patch added, removed or with a different version.
+        A host that reported the same inventory twice has no new rows. Newest first, up to 200.
+      </p>
+      <p>
+        <select value={historyHost} onChange={e => setHistoryHost(e.target.value)}>
+          {!historyHost && <option value="">Choose a host…</option>}
+          {hosts.map(h => <option key={h.hostname} value={h.hostname}>{h.hostname}</option>)}
+        </select>{' '}
+        <button onClick={() => loadHistory(historyHost)}>Refresh</button>
+        {history.length > 0 && <span style={{ color: '#666', fontSize: 13 }}> — {history.length} event(s)</span>}
+      </p>
+      {historyErr && <p style={{ color: 'darkred' }}>{historyErr}</p>}
+      {!historyErr && historyHost && history.length === 0 && <p>No change events for this host yet.</p>}
+      {history.length > 0 && <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead><tr><th align="left">When</th><th align="left">Change</th><th align="left">Kind</th><th align="left">Package / patch</th><th align="left">From</th><th align="left">To</th><th align="left">Source</th></tr></thead>
+        <tbody>{history.map((e, i) => (
+          <tr key={i}>
+            <td>{e.at}</td>
+            <td style={{ color: e.event === 'removed' ? 'darkred' : e.event === 'version_changed' ? '#8a5a00' : 'darkgreen' }}>
+              {e.event === 'version_changed' ? 'changed' : e.event}
+            </td>
+            <td>{e.kind}</td>
+            <td>{e.id}</td>
+            <td>{e.from_version || '—'}</td>
+            <td>{e.to_version || '—'}</td>
+            <td>{e.source}</td>
+          </tr>))}</tbody>
+      </table>}
     </>}
 
     {tab === 'audit' && <>
