@@ -766,18 +766,21 @@ async fn audit_view(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 async fn export_csv(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
-    let mut out = String::from("hostname,name_raw,name_normalized,package_id,version,publisher,source\n");
+    let mut out = String::from("hostname,os_name,os_version,arch,name_raw,name_normalized,package_id,version,publisher,source\n");
     let esc = csv_field;
     {
         let conn = db_conn!(state);
-        let rows: Vec<(String, String, String, String, String, String, String)> = db_rows!(conn,
-            "SELECT h.hostname, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized",
+        let rows: Vec<(String, String, String, String, String, String, String, String, String, String)> = db_rows!(conn,
+            "SELECT h.hostname, h.os_name, h.os_version, h.arch, s.name_raw, s.name_normalized, s.package_id, s.version, s.publisher, s.source FROM software s JOIN hosts h ON h.id = s.host_id ORDER BY h.hostname, s.name_normalized",
             [], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?.unwrap_or_default(), r.get::<_, Option<String>>(5)?.unwrap_or_default(), r.get::<_, String>(6)?,
+            r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?.unwrap_or_default(), r.get::<_, Option<String>>(8)?.unwrap_or_default(), r.get::<_, String>(9)?,
         )));
         for row in rows {
-            out.push_str(&format!("{},{},{},{},{},{},{}\n", esc(&row.0), esc(&row.1), esc(&row.2), esc(&row.3), esc(&row.4), esc(&row.5), esc(&row.6)));
+            out.push_str(&format!("{},{},{},{},{},{},{},{},{},{}\n",
+                esc(&row.0), esc(&row.1), esc(&row.2), esc(&row.3), esc(&row.4),
+                esc(&row.5), esc(&row.6), esc(&row.7), esc(&row.8), esc(&row.9)));
         }
     }
     ([(header::CONTENT_TYPE, "text/csv"), (header::CONTENT_DISPOSITION, "attachment; filename=\"fleetinv-software.csv\"")], out).into_response()
