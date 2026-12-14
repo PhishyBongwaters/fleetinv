@@ -184,6 +184,28 @@ macro_rules! db_rows {
     };
 }
 
+/// Run one write. A failed write returns `Err` so the handler can answer 500:
+/// `0` rows changed is the answer for "no such row", not for "the write broke".
+fn execute_write<P: rusqlite::Params>(conn: &rusqlite::Connection, sql: &str, params: P)
+    -> std::result::Result<usize, rusqlite::Error>
+{
+    conn.execute(sql, params)
+}
+
+/// A write for a handler: a failed write answers 500, never "0 rows changed".
+/// Use as `let n = db_write!(conn, SQL, params![x]);`.
+macro_rules! db_write {
+    ($conn:expr, $sql:expr, $params:expr) => {
+        match execute_write(&$conn, $sql, $params) {
+            Ok(n) => n,
+            Err(e) => return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not write the database: {e}"),
+            ),
+        }
+    };
+}
+
 /// One request's database connection (§5.2). An open failure is a 500 from the
 /// handler, not a panic: the database file can disappear while the server runs.
 /// Use as `let conn = db_conn!(state);`.
@@ -403,7 +425,7 @@ async fn create_token(State(state): State<AppState>, headers: HeaderMap, Json(re
 async fn revoke_token(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
     let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
     let conn = db_conn!(state);
-    let n = conn.execute("DELETE FROM enrollment_tokens WHERE id = ?1", params![id]).unwrap_or(0);
+    let n = db_write!(conn, "DELETE FROM enrollment_tokens WHERE id = ?1", params![id]);
     drop(conn);
     state.db.audit(&user, "token_revoked", &format!("id={id}"), None);
     Json(serde_json::json!({ "status": "ok", "deleted": n })).into_response()
@@ -426,8 +448,9 @@ async fn list_certs(State(state): State<AppState>, headers: HeaderMap) -> Respon
 async fn revoke_cert(State(state): State<AppState>, headers: HeaderMap, Path(fp): Path<String>) -> Response {
     let Ok(user) = require_admin(&state, &headers).await else { return err(StatusCode::UNAUTHORIZED, "not logged in"); };
     let conn = db_conn!(state);
-    let n = conn.execute("UPDATE client_certs SET revoked_at = ?1, revoked_reason = 'revoked by admin' WHERE fingerprint_sha256 = ?2",
-        params![fleetinv_common::utc_now(), fp]).unwrap_or(0);
+    let n = db_write!(conn,
+        "UPDATE client_certs SET revoked_at = ?1, revoked_reason = 'revoked by admin' WHERE fingerprint_sha256 = ?2",
+        params![fleetinv_common::utc_now(), fp]);
     drop(conn);
     state.db.audit(&user, "cert_revoked", &fp, None);
     Json(serde_json::json!({ "status": "ok", "updated": n })).into_response()
@@ -748,7 +771,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::query_rows;
+    use super::{execute_write, query_rows};
 
     #[test]
     fn a_failed_row_read_is_an_error_not_an_empty_list() {
@@ -771,5 +794,19 @@ mod tests {
 
         let ok: Vec<String> = query_rows(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(ok, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_write_is_an_error_not_zero_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (n TEXT NOT NULL)").unwrap();
+
+        // A write that matches no row is really 0: "no such token or cert".
+        let none = execute_write(&conn, "DELETE FROM t WHERE n = ?1", rusqlite::params!["x"]).unwrap();
+        assert_eq!(none, 0);
+
+        // A write that cannot run is an error, not 0 rows changed.
+        let broken = execute_write(&conn, "DELETE FROM missing WHERE n = ?1", rusqlite::params!["x"]);
+        assert!(broken.is_err(), "a failed write must not look like no such row");
     }
 }
