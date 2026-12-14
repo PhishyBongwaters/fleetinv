@@ -124,6 +124,68 @@ fn san_dns_names(sans: &[SanType]) -> Vec<String> {
         .collect()
 }
 
+/// The SANs inside a stored certificate, as text: DNS names as written, IPs in
+/// their usual form (§5.5).
+fn cert_sans(cert_pem: &str) -> Result<Vec<String>> {
+    use x509_parser::prelude::*;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|e| anyhow::anyhow!("parse stored server certificate: {e}"))?;
+    let (_, x509) = X509Certificate::from_der(&pem.contents)
+        .map_err(|e| anyhow::anyhow!("parse stored server certificate: {e}"))?;
+    let Some(ext) = x509.subject_alternative_name()
+        .map_err(|e| anyhow::anyhow!("read SAN extension: {e}"))? else {
+        return Ok(Vec::new());
+    };
+    Ok(ext.value.general_names.iter().filter_map(|n| match n {
+        GeneralName::DNSName(d) => Some(d.to_string()),
+        GeneralName::IPAddress(b) => match b.len() {
+            4 => Some(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()),
+            16 => {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(b);
+                Some(std::net::Ipv6Addr::from(a).to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    }).collect())
+}
+
+/// How the stored certificate's SANs differ from the configured list (§5.5).
+#[derive(Debug, PartialEq)]
+struct SanDiff {
+    stored: Vec<String>,
+    configured: Vec<String>,
+    /// Configured names the certificate does not cover: clients using them fail.
+    missing: Vec<String>,
+    /// Names in the certificate that are no longer configured.
+    extra: Vec<String>,
+}
+
+/// `Some` when the stored certificate's SANs differ from `configured`, `None`
+/// when they match. Order does not matter, and DNS names compare without case.
+fn san_diff(cert_pem: &str, configured: &[SanType]) -> Result<Option<SanDiff>> {
+    let stored = cert_sans(cert_pem)?;
+    let configured: Vec<String> = configured.iter().filter_map(|s| match s {
+        SanType::DnsName(n) => Some(n.to_string()),
+        SanType::IpAddress(ip) => Some(ip.to_string()),
+        _ => None,
+    }).collect();
+    let key = |s: &str| s.to_lowercase();
+    let stored_keys: std::collections::BTreeSet<String> = stored.iter().map(|s| key(s)).collect();
+    let configured_keys: std::collections::BTreeSet<String> =
+        configured.iter().map(|s| key(s)).collect();
+    if stored_keys == configured_keys {
+        return Ok(None);
+    }
+    Ok(Some(SanDiff {
+        missing: configured.iter().filter(|s| !stored_keys.contains(&key(s))).cloned().collect(),
+        extra: stored.iter().filter(|s| !configured_keys.contains(&key(s))).cloned().collect(),
+        stored,
+        configured,
+    }))
+}
+
 pub fn load_or_create_server_cert(
     ca: &Ca,
     dir: &Path,
@@ -132,7 +194,26 @@ pub fn load_or_create_server_cert(
     let cert_path = dir.join("server-cert.pem");
     let key_path = dir.join("server-key.pem");
     if cert_path.exists() && key_path.exists() {
-        return Ok((fs::read_to_string(&cert_path)?, fs::read_to_string(&key_path)?));
+        let cert_pem = fs::read_to_string(&cert_path)?;
+        // §5.5: the stored cert is kept as it is, so a changed --server-sans
+        // would otherwise have no effect and no explanation.
+        match san_diff(&cert_pem, sans) {
+            Ok(None) => {}
+            Ok(Some(d)) => {
+                eprintln!("fleetinv-server: WARNING: the stored server certificate SANs differ from --server-sans");
+                eprintln!("fleetinv-server:   certificate: {}", d.stored.join(", "));
+                eprintln!("fleetinv-server:   configured:  {}", d.configured.join(", "));
+                if !d.missing.is_empty() {
+                    eprintln!("fleetinv-server:   NOT in the certificate: {} — clients using these names fail with \"certificate not valid for name …\"", d.missing.join(", "));
+                }
+                if !d.extra.is_empty() {
+                    eprintln!("fleetinv-server:   no longer configured: {}", d.extra.join(", "));
+                }
+                eprintln!("fleetinv-server: to apply the configured list: stop the server, delete server-cert.pem and server-key.pem, start again. Agents pin the CA, so they do not re-enroll");
+            }
+            Err(e) => eprintln!("fleetinv-server: WARNING: cannot check the stored server certificate SANs: {e}"),
+        }
+        return Ok((cert_pem, fs::read_to_string(&key_path)?));
     }
     let mut params = CertificateParams::new(san_dns_names(sans))?;
     params.distinguished_name = dn("fleetinv-server");
@@ -266,6 +347,39 @@ mod tests {
         assert!(names.contains(&"192.168.2.20".to_string()), "{names:?}");
         assert!(names.contains(&"100.119.58.122".to_string()), "{names:?}");
         assert!(names.contains(&"localhost".to_string()), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_cert_san_mismatch_is_reported() {
+        // §5.5: a changed --server-sans must be visible even though the stored
+        // certificate is reused. Missing names are the ones that break clients.
+        let dir = std::env::temp_dir()
+            .join(format!("fleetinv-ca-diff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ca = load_or_create_ca(&dir).unwrap();
+        let (cert, _key) =
+            load_or_create_server_cert(&ca, &dir, &default_server_sans()).unwrap();
+
+        // Same list in another order, and a DNS name in another case: no change.
+        let same = parse_server_sans("127.0.0.1,FleetInv,localhost").unwrap();
+        assert!(san_diff(&cert, &same).unwrap().is_none());
+
+        // A new name the certificate does not cover.
+        let added = parse_server_sans("localhost,fleetinv,127.0.0.1,fleet.example.com").unwrap();
+        let diff = san_diff(&cert, &added).unwrap().expect("a new SAN must be reported");
+        assert_eq!(diff.missing, vec!["fleet.example.com".to_string()]);
+        assert!(diff.extra.is_empty());
+
+        // A name removed from the configuration: harmless, but reported.
+        let removed = parse_server_sans("localhost").unwrap();
+        let diff = san_diff(&cert, &removed).unwrap().expect("a dropped SAN must be reported");
+        assert!(diff.missing.is_empty());
+        assert_eq!(diff.extra, vec!["fleetinv".to_string(), "127.0.0.1".to_string()]);
+
+        // A reused certificate still comes back unchanged.
+        let (again, _) = load_or_create_server_cert(&ca, &dir, &added).unwrap();
+        assert_eq!(again, cert, "the stored certificate must not be rewritten");
         let _ = fs::remove_dir_all(&dir);
     }
 }
