@@ -595,7 +595,10 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    and logs the cause, so an anonymous caller cannot learn table names from the
    reply; admin routes keep the cause. `/api/v1/report` joined that set: its
    `store failed: <cause>` body went to any enrolled agent, and it now answers
-   the same generic `500` with the cause in the server log.
+   the same generic `500` with the cause in the server log. The certificate
+   issuance on `/enroll` still sent `cert issuance failed: <cause>` to an
+   anonymous caller, where the cause can carry a file path; it now answers the
+   generic message and logs the cause.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

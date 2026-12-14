@@ -1018,3 +1018,18 @@ returns `anyhow::Error` and not a `rusqlite::Error`. Test
 `a_public_route_does_not_leak_the_database_error` covers both: the body of a
 `rusqlite::Error` case and of an `anyhow::Error` case holds no table name. The
 server was stopped after the check.
+
+### Certificate issuance on `/enroll`, same rule (2026-12-14)
+
+A failed `ca::issue_client_cert` sent `cert issuance failed: <cause>` to an
+anonymous caller. The cause can carry a file path, so `/enroll` now answers the
+generic `500` for this case too and prints
+`fleetinv-server: cert issuance failed (public route): <cause>` to the server
+log. The successful path is unchanged.
+
+This one has no live capture: the CA key and the hostname are already validated
+before the call, and the issuance works on the CA held in memory, so the test
+VM has no way to make it fail through the HTTP route. Test
+`a_public_route_does_not_leak_the_database_error` feeds a `std::io::Error` with
+a path in it (`permission denied: /data/ca-key.pem`) and asserts the body holds
+the fixed message and no part of the path.
