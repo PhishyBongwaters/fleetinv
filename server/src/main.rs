@@ -599,6 +599,53 @@ async fn host_events(State(state): State<AppState>, headers: HeaderMap,
     Json(serde_json::json!({ "hostname": hostname, "events": events })).into_response()
 }
 
+/// Change events for the whole fleet, filtered by a time range, a kind, an
+/// event and a name substring. The per-host endpoint answers "what changed on
+/// this host"; this one answers "which hosts gained or lost a package".
+async fn fleet_events_view(State(state): State<AppState>, headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = require_admin(&state, &headers).await { return r; }
+    let pick = |key: &str| q.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    // A timestamp that does not parse would make every string comparison wrong,
+    // so say so instead of returning a misleading empty list.
+    for key in ["from", "to"] {
+        if let Some(v) = pick(key) {
+            if chrono::DateTime::parse_from_rfc3339(&v).is_err() {
+                return err(StatusCode::BAD_REQUEST,
+                    &format!("{key} must be an RFC 3339 timestamp, e.g. 2026-12-01T00:00:00Z"));
+            }
+        }
+    }
+    let (from, to, event) = (pick("from"), pick("to"), pick("event"));
+    let kind = pick("kind");
+    if let Some(k) = &kind {
+        if k != "software" && k != "patch" {
+            return err(StatusCode::BAD_REQUEST, "kind must be software or patch");
+        }
+    }
+    if let Some(e) = &event {
+        if !["added", "removed", "version_changed"].contains(&e.as_str()) {
+            return err(StatusCode::BAD_REQUEST, "event must be added, removed or version_changed");
+        }
+    }
+    let like = pick("q").map(|v| format!("%{}%", v.to_lowercase()));
+    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(200).clamp(1, 1000);
+    let rows = match state.db.fleet_events(from.as_deref(), to.as_deref(), kind.as_deref(),
+        event.as_deref(), like.as_deref(), limit)
+    {
+        Ok(rows) => rows,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not read the change history: {e}")),
+    };
+    let events: Vec<serde_json::Value> = rows.into_iter()
+        .map(|(hostname, kind, id, source, event, from_version, to_version, at, report_id)| serde_json::json!({
+            "hostname": hostname, "kind": kind, "id": id, "source": source, "event": event,
+            "from_version": from_version, "to_version": to_version,
+            "at": at, "report_id": report_id,
+        })).collect();
+    Json(serde_json::json!({ "events": events })).into_response()
+}
+
 async fn search_software(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let term = q.get("q").cloned().unwrap_or_default();
@@ -787,6 +834,7 @@ async fn main() -> Result<()> {
         .route("/api/v1/hosts", get(list_hosts))
         .route("/api/v1/hosts/{hostname}", get(host_detail))
         .route("/api/v1/hosts/{hostname}/events", get(host_events))
+        .route("/api/v1/events", get(fleet_events_view))
         .route("/api/v1/software", get(search_software))
         .route("/api/v1/patches", get(list_patches))
         .route("/api/v1/audit", get(audit_view))

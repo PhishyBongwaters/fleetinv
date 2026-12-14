@@ -593,6 +593,48 @@ impl Db {
             .map(|(k, id, src, ev, fv, tv, at, rid, _)| (k, id, src, ev, fv, tv, at, rid))
             .collect()))
     }
+
+    /// Change events for the whole fleet, newest first. A row is
+    /// (hostname, kind, id, source, event, from_version, to_version, at,
+    /// report_id).
+    ///
+    /// Every filter is optional. `from` and `to` are RFC 3339 timestamps
+    /// compared as strings, `kind` is "software" or "patch", `event` is
+    /// "added", "removed" or "version_changed", and `like` is a lower-case
+    /// `%term%` pattern for the package or patch id. A failed read is an `Err`,
+    /// never an empty list.
+    pub fn fleet_events(&self, from: Option<&str>, to: Option<&str>, kind: Option<&str>,
+                        event: Option<&str>, like: Option<&str>, limit: i64)
+        -> Result<Vec<(String, String, String, String, String, Option<String>, Option<String>, String, i64)>>
+    {
+        let conn = self.conn()?;
+        // One statement for both tables: the shape is the same, only the id
+        // column and the kind tag differ. SQLite orders a compound SELECT by
+        // output position, so `ORDER BY 8` is `at`.
+        let sql = "\
+            SELECT h.hostname, 'software', e.package_id, e.source, e.event, e.from_version, e.to_version, e.at, e.report_id
+            FROM software_events e JOIN hosts h ON h.id = e.host_id
+            WHERE (?1 IS NULL OR e.at >= ?1) AND (?2 IS NULL OR e.at <= ?2)
+              AND (?3 IS NULL OR ?3 = 'software') AND (?4 IS NULL OR e.event = ?4)
+              AND (?5 IS NULL OR lower(e.package_id) LIKE ?5)
+            UNION ALL
+            SELECT h.hostname, 'patch', e.patch_id, e.source, e.event, e.from_version, e.to_version, e.at, e.report_id
+            FROM patch_events e JOIN hosts h ON h.id = e.host_id
+            WHERE (?1 IS NULL OR e.at >= ?1) AND (?2 IS NULL OR e.at <= ?2)
+              AND (?3 IS NULL OR ?3 = 'patch') AND (?4 IS NULL OR e.event = ?4)
+              AND (?5 IS NULL OR lower(e.patch_id) LIKE ?5)
+            ORDER BY 8 DESC, 1, 2, 3
+            LIMIT ?6";
+        let mut stmt = conn.prepare(sql)?;
+        let mapped = stmt.query_map(params![from, to, kind, event, like, limit.max(1)], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?, r.get::<_, i64>(8)?,
+        )))?;
+        let mut rows = Vec::new();
+        for row in mapped { rows.push(row?); }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -653,6 +695,40 @@ mod tests {
         // not drop the rows and look like a host with no changes.
         db.conn().unwrap().execute_batch("DROP TABLE software_events").unwrap();
         assert!(db.events_for_host("web01", 100).is_err());
+    }
+
+    #[test]
+    fn fleet_events_filters_across_hosts() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        db.store_report(&test_report(&[("curl", "8.14.1")], &[("KB1", "pending")]), None).unwrap();
+        let mut second = test_report(&[("vim", "9.1")], &[]);
+        second.host.hostname = "db01".into();
+        db.store_report(&second, None).unwrap();
+
+        // No filter: every host, both kinds.
+        let all = db.fleet_events(None, None, None, None, None, 100).unwrap();
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all.iter().any(|r| r.0 == "db01") && all.iter().any(|r| r.0 == "web01"));
+        assert!(all.iter().any(|r| r.1 == "patch"));
+
+        // One filter at a time: kind, id substring and event.
+        let patches = db.fleet_events(None, None, Some("patch"), None, None, 100).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].2, "KB1");
+        let curl = db.fleet_events(None, None, None, None, Some("%curl%"), 100).unwrap();
+        assert_eq!(curl.len(), 1);
+        assert_eq!(curl[0].2, "curl");
+        assert_eq!(db.fleet_events(None, None, None, Some("added"), None, 100).unwrap().len(), 3);
+
+        // A range that excludes everything is empty, not an error.
+        let future = db.fleet_events(Some("2999-01-01T00:00:00Z"), None, None, None, None, 100).unwrap();
+        assert!(future.is_empty());
+        let wide = db.fleet_events(Some("2000-01-01T00:00:00Z"), Some("2999-12-31T00:00:00Z"), None, None, None, 100).unwrap();
+        assert_eq!(wide.len(), 3);
+
+        // A broken read is an error, not an empty list.
+        db.conn().unwrap().execute_batch("DROP TABLE patch_events").unwrap();
+        assert!(db.fleet_events(None, None, None, None, None, 100).is_err());
     }
 
     #[test]
