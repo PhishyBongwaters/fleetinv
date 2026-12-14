@@ -27,19 +27,36 @@ include!(concat!(env!("OUT_DIR"), "/embedded_ca.rs"));
 include!(concat!(env!("OUT_DIR"), "/embedded_url.rs"));
 
 /// Where the agent keeps its certs and offline queue when nothing
-/// overrides it: the platform's machine-wide data directory.
+/// overrides it. Installs direct to host, per user: no root, no admin.
+/// A legacy machine-wide directory that already holds a client cert
+/// still wins, so an enrolled host does not orphan its identity when
+/// the default moves.
 fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
-    {
-        let base = std::env::var_os("ProgramData")
+    let (user_dir, legacy_dir) = {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Local"));
+        let program_data = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        base.join("fleetinv-agent")
-    }
+        (local.join("fleetinv-agent"), program_data.join("fleetinv-agent"))
+    };
     #[cfg(not(windows))]
+    let (user_dir, legacy_dir) = {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from(".local/share"));
+        (data_home.join("fleetinv-agent"), PathBuf::from("/var/lib/fleetinv-agent"))
+    };
+    if !user_dir.join("client-cert.pem").exists()
+        && legacy_dir.join("client-cert.pem").exists()
     {
-        PathBuf::from("/var/lib/fleetinv-agent")
+        return legacy_dir;
     }
+    user_dir
 }
 
 #[derive(Parser, Debug)]
@@ -49,7 +66,7 @@ struct Args {
     #[arg(long, env = "FLEETINV_SERVER_URL")]
     server_url: Option<String>,
     /// Directory for config, certs and the offline queue
-    /// (default: /var/lib/fleetinv-agent, C:\ProgramData\fleetinv-agent on Windows)
+    /// (default: per-user data dir, no root/admin needed)
     #[arg(long, env = "FLEETINV_DATA_DIR", default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
     /// Enroll with a one-time token, then exit (does not send a report)
