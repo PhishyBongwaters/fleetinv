@@ -277,12 +277,21 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
         Ok(c) => c, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("cert issuance failed: {e}")),
     };
     {
-        let conn = db_conn!(state);
+        let mut conn = db_conn!(state);
         let now = fleetinv_common::utc_now();
-        let _ = conn.execute("UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
+        // Both writes or neither: a host must not end up with a burned token
+        // and no cert row. A failed write or commit answers 500 (§9).
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not write the database: {e}")),
+        };
+        db_write!(tx, "UPDATE enrollment_tokens SET used_at = ?1, used_by_hostname = ?2 WHERE id = ?3",
             params![now, hostname, id]);
-        let _ = conn.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
+        db_write!(tx, "INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
             params![issued.fingerprint_sha256, issued.serial_hex, hostname, now, issued.expires_at]);
+        if let Err(e) = tx.commit() {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not write the database: {e}"));
+        }
     }
     state.db.audit("enroll", "enroll_ok", &format!("host={hostname} fingerprint={}", issued.fingerprint_sha256), Some(&ip));
     Json(serde_json::json!({
@@ -365,7 +374,7 @@ async fn login(State(state): State<AppState>, headers: HeaderMap,
     let expires = (chrono::Utc::now() + chrono::Duration::hours(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
         let conn = db_conn!(state);
-        let _ = conn.execute("INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
+        db_write!(conn, "INSERT INTO sessions (token_hash, username, created_at, expires_at, source_ip) VALUES (?1,?2,?3,?4,?5)",
             params![sha256_hex(&token), req.username, fleetinv_common::utc_now(), expires, ip]);
     }
     state.db.audit(&req.username, "login_ok", "", Some(&ip));
@@ -378,7 +387,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
         if let Some(tok) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
             .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("fleetinv_session=").map(|s| s.to_string()))) {
             let conn = db_conn!(state);
-            let _ = conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![sha256_hex(&tok)]);
+            db_write!(conn, "DELETE FROM sessions WHERE token_hash = ?1", params![sha256_hex(&tok)]);
             let _ = user;
         }
     }
