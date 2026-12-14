@@ -322,6 +322,17 @@ pub fn latest_report_meta(conn: &Connection, host_id: i64)
         .optional()?)
 }
 
+/// The audit `INSERT`. `Db::audit` owns the logging of a failure; this split
+/// keeps the failure path testable without a server.
+fn write_audit(conn: &Connection, actor: &str, action: &str, detail: &str,
+               source_ip: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO audit_log (at, actor, action, detail, source_ip) VALUES (?1,?2,?3,?4,?5)",
+        params![fleetinv_common::utc_now(), actor, action, detail, source_ip.unwrap_or("")],
+    )?;
+    Ok(())
+}
+
 impl Db {
     /// A connection for one request (§5.2). It is held only by that request, so
     /// reads never queue behind an ingest write; a pooled one is reused instead
@@ -340,13 +351,18 @@ impl Db {
         }
     }
 
+    /// One audit row. A write that fails is reported in the server log, not
+    /// dropped. The request keeps its own answer: the action it audits (a
+    /// login, a stored report) already happened, so a 500 would be a lie and an
+    /// agent retry would repeat the action.
     pub fn audit(&self, actor: &str, action: &str, detail: &str, source_ip: Option<&str>) {
-        let now = fleetinv_common::utc_now();
-        let Ok(conn) = self.conn() else { return };
-        let _ = conn.execute(
-            "INSERT INTO audit_log (at, actor, action, detail, source_ip) VALUES (?1,?2,?3,?4,?5)",
-            params![now, actor, action, detail, source_ip.unwrap_or("")],
-        );
+        let result: Result<()> = self.conn().and_then(|conn| {
+            write_audit(&conn, actor, action, detail, source_ip)?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            eprintln!("fleetinv-server: audit write failed (actor={actor} action={action}): {e}");
+        }
     }
 
     /// Store a report, replacing the host's previous software/patch rows
@@ -363,9 +379,12 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = fleetinv_common::utc_now();
         let host_id: i64 = {
+            // A read that fails is an error: `.ok()` here made a broken read
+            // look like "host not seen before" and sent the ingest on to create
+            // a second host row for a host that already exists.
             let existing: Option<i64> = tx.query_row(
                 "SELECT id FROM hosts WHERE hostname = ?1", params![report.host.hostname],
-                |r| r.get(0)).ok();
+                |r| r.get(0)).optional()?;
             match existing {
                 Some(id) => {
                     tx.execute("UPDATE hosts SET os_name=?1, os_version=?2, arch=?3, hardware_uuid=?4, last_seen=?5 WHERE id=?6",
@@ -630,6 +649,36 @@ mod tests {
         // not drop the rows and look like a host with no changes.
         db.conn().unwrap().execute_batch("DROP TABLE software_events").unwrap();
         assert!(db.events_for_host("web01", 100).is_err());
+    }
+
+    #[test]
+    fn a_failed_audit_write_is_an_error_not_a_dropped_row() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        let conn = db.conn().unwrap();
+        write_audit(&conn, "admin", "login_ok", "", None).unwrap();
+        let stored: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'login_ok'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 1);
+        // Take the table away: the write must report the problem, so `audit`
+        // can log it, instead of looking like a stored row.
+        conn.execute_batch("DROP TABLE audit_log").unwrap();
+        assert!(write_audit(&conn, "admin", "login_ok", "", None).is_err(),
+            "a failed audit write must not be dropped");
+    }
+
+    #[test]
+    fn a_failed_host_read_is_an_error_not_a_new_host() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        db.store_report(&test_report(&[("curl", "8.14.1")], &[]), None).unwrap();
+        // Take the table away after clearing the rows that point at it. The
+        // read that finds the host must fail the ingest, not look like "host
+        // not seen before" and insert a second host row.
+        db.conn().unwrap().execute_batch(
+            "DELETE FROM software_events; DELETE FROM patch_events; DELETE FROM software;
+             DELETE FROM patches; DELETE FROM reports; DROP TABLE hosts;").unwrap();
+        let err = db.store_report(&test_report(&[("curl", "8.14.2")], &[]), None)
+            .expect_err("a failed host read must fail the ingest");
+        assert!(err.to_string().contains("hosts"), "the cause must name the table: {err}");
     }
 
     #[test]
