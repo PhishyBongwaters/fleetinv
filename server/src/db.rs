@@ -2,7 +2,7 @@
 //! Backup = copy the file + config (server stopped, or SQLite backup).
 use anyhow::Result;
 use fleetinv_common::Report;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -527,35 +527,42 @@ impl Db {
         }
     }
 
-    /// Change events for one host, newest first.
-    /// Returns (kind, id, source, event, from_version, to_version, at, report_id)
-    /// where kind is "software" or "patch".
-    pub fn events_for_host(&self, hostname: &str, limit: i64) -> Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)> {
-        let Ok(conn) = self.conn() else { return vec![] };
+    /// Change events for one host, newest first. A row is
+    /// (kind, id, source, event, from_version, to_version, at, report_id), and
+    /// kind is "software" or "patch".
+    ///
+    /// `Ok(None)` means the host is not in the table, so the caller can answer
+    /// 404. A query that fails is an `Err`, never an empty list: "no changes"
+    /// and "the read broke" must not give the same answer.
+    pub fn events_for_host(&self, hostname: &str, limit: i64)
+        -> Result<Option<Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)>>>
+    {
+        let conn = self.conn()?;
         let host_id: Option<i64> = conn.query_row(
-            "SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
-        let Some(host_id) = host_id else { return vec![]; };
+            "SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0))
+            .optional()?;
+        let Some(host_id) = host_id else { return Ok(None); };
         let mut rows: Vec<(String, String, String, String, Option<String>, Option<String>, String, i64, i64)> = Vec::new();
-        {
-            let mut s = conn.prepare("SELECT 'software', package_id, source, event, from_version, to_version, at, report_id, id FROM software_events WHERE host_id = ?1").unwrap();
-            for r in s.query_map(params![host_id], |r| Ok((
+        // Both event tables have the same shape: only the kind and the id column differ.
+        for (table, kind, id_column) in [
+            ("software_events", "software", "package_id"),
+            ("patch_events", "patch", "patch_id"),
+        ] {
+            let sql = format!(
+                "SELECT '{kind}', {id_column}, source, event, from_version, to_version, at, report_id, id \
+                 FROM {table} WHERE host_id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params![host_id], |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
                 r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
-            ))).unwrap().filter_map(|r| r.ok()) { rows.push(r); }
-        }
-        {
-            let mut s = conn.prepare("SELECT 'patch', patch_id, source, event, from_version, to_version, at, report_id, id FROM patch_events WHERE host_id = ?1").unwrap();
-            for r in s.query_map(params![host_id], |r| Ok((
-                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
-            ))).unwrap().filter_map(|r| r.ok()) { rows.push(r); }
+            )))?;
+            for row in mapped { rows.push(row?); }
         }
         rows.sort_by(|a, b| b.7.cmp(&a.7).then(b.8.cmp(&a.8)));
-        rows.into_iter().take(limit.max(1) as usize)
+        Ok(Some(rows.into_iter().take(limit.max(1) as usize)
             .map(|(k, id, src, ev, fv, tv, at, rid, _)| (k, id, src, ev, fv, tv, at, rid))
-            .collect()
+            .collect()))
     }
 }
 
@@ -590,6 +597,35 @@ mod tests {
         r
     }
 
+    /// The events of a host the test just reported, or a panic that names the
+    /// reason: `Err` is a broken read, `None` is a missing host.
+    fn events(db: &Db, hostname: &str) -> Vec<(String, String, String, String, Option<String>, Option<String>, String, i64)> {
+        db.events_for_host(hostname, 100)
+            .expect("the read failed")
+            .expect("the host is missing")
+    }
+
+    #[test]
+    fn an_unknown_host_is_not_an_empty_history() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        // No report for "ghost": the handler can answer 404.
+        assert!(db.events_for_host("ghost", 100).unwrap().is_none());
+        // A host that reported nothing has events [] — a different answer, and
+        // the one that means "no changes".
+        db.store_report(&test_report(&[], &[]), None).unwrap();
+        assert_eq!(db.events_for_host("web01", 100).unwrap().map(|v| v.len()), Some(0));
+    }
+
+    #[test]
+    fn a_broken_read_is_an_error_not_an_empty_history() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        db.store_report(&test_report(&[("curl", "8.14.1")], &[]), None).unwrap();
+        // Take the table away: a read that cannot run must report the problem,
+        // not drop the rows and look like a host with no changes.
+        db.conn().unwrap().execute_batch("DROP TABLE software_events").unwrap();
+        assert!(db.events_for_host("web01", 100).is_err());
+    }
+
     #[test]
     fn history_events_option_b() {
         let db = open(std::path::Path::new(":memory:")).unwrap();
@@ -598,7 +634,7 @@ mod tests {
             &[("curl", "pending")]);
         db.store_report(&a, None).unwrap();
         // First report: everything is "added".
-        let ev = db.events_for_host("web01", 100);
+        let ev = events(&db, "web01");
         assert_eq!(ev.len(), 4);
         assert!(ev.iter().all(|e| e.3 == "added"));
 
@@ -607,7 +643,7 @@ mod tests {
             &[("curl", "8.14.2"), ("vim", "9.1"), ("git", "2.40")],
             &[("curl", "installed")]);
         db.store_report(&b, None).unwrap();
-        let ev = db.events_for_host("web01", 100);
+        let ev = events(&db, "web01");
         // 4 added (first report) + 4 new events = 8 total: 3 software
         // (curl changed, openssl removed, git added) + 1 patch
         // (curl pending -> installed).
@@ -624,7 +660,7 @@ mod tests {
 
         // Third report, identical to the second: zero new events.
         db.store_report(&b, None).unwrap();
-        let ev = db.events_for_host("web01", 100);
+        let ev = events(&db, "web01");
         assert_eq!(ev.len(), 8);
         assert!(!ev.iter().any(|e| e.7 == 3));
     }
@@ -643,7 +679,7 @@ mod tests {
         });
         db.store_report(&a, None).unwrap();
         db.store_report(&a, None).unwrap();
-        let ev = db.events_for_host("web01", 100);
+        let ev = events(&db, "web01");
         assert_eq!(ev.len(), 1, "duplicate rows must not re-add: {ev:?}");
         assert_eq!(ev[0].3, "added");
 
@@ -654,7 +690,7 @@ mod tests {
             publisher: None, install_date: None, source: "dpkg".into(),
         });
         db.store_report(&b, None).unwrap();
-        let ev = db.events_for_host("web01", 100);
+        let ev = events(&db, "web01");
         assert_eq!(ev.len(), 2, "one arch bump = one event: {ev:?}");
         let ch = ev.iter().find(|e| e.7 == 3).unwrap();
         assert_eq!(ch.3, "version_changed");
@@ -694,7 +730,7 @@ mod tests {
         assert_eq!(kept, "legacy-host");
         // Events tables exist and accept a row via a fresh report.
         db.store_report(&test_report(&[("curl", "8.14.1")], &[]), None).unwrap();
-        assert_eq!(db.events_for_host("web01", 10).len(), 1);
+        assert_eq!(events(&db, "web01").len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

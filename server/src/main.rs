@@ -473,7 +473,16 @@ async fn host_events(State(state): State<AppState>, headers: HeaderMap,
     Path(hostname): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100).clamp(1, 1000);
-    let events: Vec<serde_json::Value> = state.db.events_for_host(&hostname, limit).into_iter()
+    let rows = match state.db.events_for_host(&hostname, limit) {
+        Ok(Some(rows)) => rows,
+        // An unknown host is not a host with no changes.
+        Ok(None) => return err(StatusCode::NOT_FOUND, "host not found"),
+        // A read that broke is not "no changes" either: say so, do not send []
+        // (the kind of silent answer this endpoint exists to avoid).
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not read the change history: {e}")),
+    };
+    let events: Vec<serde_json::Value> = rows.into_iter()
         .map(|(kind, id, source, event, from_version, to_version, at, report_id)| serde_json::json!({
             "kind": kind, "id": id, "source": source, "event": event,
             "from_version": from_version, "to_version": to_version,
