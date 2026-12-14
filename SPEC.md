@@ -287,7 +287,9 @@ Versioned REST under `/api/v1`:
 - `POST /api/v1/enroll` — one-time token → client cert.
 - `GET /api/v1/hosts`, `GET /api/v1/hosts/:hostname`,
   `GET /api/v1/hosts/:hostname/events?limit=` (change events, newest
-  first, default 100, max 1000),
+  first, default 100, max 1000; `404` for a host that is not in the table,
+  `500` if the change history cannot be read — never `200` with `[]` for
+  either case, because that is the answer for a host with no changes),
   `GET /api/v1/software?q=`, `GET /api/v1/patches?status=`,
   `GET /api/v1/audit`, `GET /api/v1/export.csv` — admin session required.
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.

@@ -97,12 +97,12 @@ still open:
   `/events`, so "when was curl upgraded on web01?" cannot be answered in the
   UI, only by curl. The issue does not require UI, but the tracker text
   implies the admin can ask that question.
-- `GET /api/v1/hosts/{hostname}/events` for an unknown host returns HTTP 200
-  with `"events": []` (`events_for_host` returns `vec![]` when the host id is
-  `None`), so an unknown host and a host with no changes look the same.
-- `events_for_host` uses `.unwrap()` on `prepare`/`query_map` and
-  `.filter_map(|r| r.ok())`, so a decode failure silently drops events instead
-  of erroring.
+- ~~`GET /api/v1/hosts/{hostname}/events` returns 200 with an empty list for an
+  unknown host, and `events_for_host` swallows query errors, so "no such
+  host", "the read broke" and "no changes" looked alike.~~ **Fixed
+  2026-12-14.** `events_for_host` returns `Result<Option<Vec<row>>>` and
+  `host_events` answers `404` for `None` and `500` for `Err`; live check and
+  the two tests are in `docs/LIVE-VERIFY.md`.
 
 ## §2 Persist and surface `collectors{}` and `agent_version` — DONE (6/6)
 
@@ -563,11 +563,13 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    has to open `agent.log` on the host to see why it is silent, and the whole
    path is unverified on Windows (§3). A host that was never installed and a
    host whose task fails still look the same in the UI.
-4. **The change-history endpoint hides its own errors.** `events_for_host`
-   unwraps `prepare`/`query_map` and filters out decode failures, and
-   `host_events` returns 200/empty for an unknown host, so "no changes" and
-   "something broke" and "no such host" are the same response. For an endpoint
-   whose job is audit-shaped answers, that is a trust problem.
+4. **The change-history endpoint hid its own errors — fixed.** `events_for_host`
+   unwrapped `prepare`/`query_map` and filtered out decode failures, and
+   `host_events` returned 200/empty for an unknown host, so "no changes",
+   "something broke" and "no such host" were the same response. It now returns
+   `Result<Option<Vec<row>>>`, so the handler answers `404` for a missing host
+   and `500` for a failed read; a live run shows both codes, and the two paths
+   have tests (`docs/LIVE-VERIFY.md`).
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.
@@ -608,11 +610,12 @@ In the order the issue itself gives (§5.3 first, then §1, §2, §4):
    database by hand, so no real deployed `fleetinv.db` has been upgraded yet —
    do that once by hand before shipping.
 2. **§1 — finish the edges, not the core.** The model is done; the loose ends
-   are (a) an events view or at least an "History" panel in `App.tsx`, (b) 404
-   on unknown host in `host_events`, (c) replace the `unwrap()`/`filter_map`
-   in `events_for_host` with proper error handling, (d) document the per-source
-   patch identity in `docs/` or SPEC §8 instead of only in a code comment,
-   (e) an operator note for upgrading an existing `fleetinv.db`.
+   are (a) an events view or at least an "History" panel in `App.tsx`,
+   (b) ~~404 on unknown host~~ and (c) ~~replace the `unwrap()`/`filter_map` in
+   `events_for_host`~~ — both done 2026-12-14 (`Result<Option<…>>`; `404` and
+   `500` verified live) — plus (d) document the per-source patch identity in
+   `docs/` or SPEC §8 instead of only in a code comment, and (e) an operator
+   note for upgrading an existing `fleetinv.db`.
 3. **§2 — done, all six criteria.** `apt` now reports
    `unknown: apt list failed (exit n)` and `not installed`, the same as
    `snap`/`flatpak`/`dnf`. Two nice-to-haves remain, neither a criterion: the
@@ -650,6 +653,8 @@ cargo test --workspace   →  EXIT=0
 The §1, §2, §4, §5.3 and §5.5 tests are among the passing ones:
 `db::tests::history_events_option_b`,
 `db::tests::history_events_multiarch_duplicates`,
+`db::tests::an_unknown_host_is_not_an_empty_history`,
+`db::tests::a_broken_read_is_an_error_not_an_empty_history`,
 `db::tests::migrate_legacy_v0_db`,
 `db::tests::migrate_v1_to_v2_adds_report_meta_columns`,
 `db::tests::migrate_v3_adds_retention_indexes`,

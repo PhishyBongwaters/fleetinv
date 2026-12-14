@@ -732,3 +732,54 @@ count and `+N more` after four states, and the plain sentence when no rollup
 exists) and `cbs_install_time_is_a_readable_utc_stamp`
 (FILETIME 31124898/2308664192 → `2024-08-13 17:02:11`, and `0` → `None`). The
 `winreg` reads themselves run only on Windows and have not run yet.
+
+## 2026-12-14 — `/events`: 404 for an unknown host, error for a broken read
+
+Two gaps from the §1 audit. `events_for_host` returned `vec![]` for an unknown
+host and swallowed query errors, so "no such host", "the read broke" and "no
+changes" all came back as `200` with `"events": []`.
+
+Now `events_for_host` returns `Result<Option<Vec<row>>>`: `None` means the host
+is not in the table, `Err` means the read failed. `host_events` answers `404`
+for `None` and `500` (with the error text) for `Err`.
+
+Live check: a fresh data dir `/tmp/evtest`, `fleetinv-server` on
+`127.0.0.1:9480`, break-glass admin session, then two requests:
+
+```
+$ curl -sk -b cookies -w "\nHTTP %{http_code}\n" https://127.0.0.1:9480/api/v1/hosts/ghost/events
+{"error":"host not found"}
+HTTP 404
+
+$ curl -sk -b cookies -w "\nHTTP %{http_code}\n" https://127.0.0.1:9480/api/v1/hosts/quiet01/events
+{"events":[],"hostname":"quiet01"}
+HTTP 200
+```
+
+`quiet01` was a `hosts` row inserted straight into the DB, so it has no events
+and the answer is a real `200` with an empty list — which is now different from
+the `404`.
+
+Then the read was broken on the running server: `DROP TABLE software_events` on
+`/tmp/evtest500/fleetinv.db` from another connection, server still up. The same
+request now answers `500`, and the unknown-host answer stays `404`:
+
+```
+$ python3 -c "...; c.execute('DROP TABLE software_events')"
+tables now: ['patch_events']
+
+$ curl -sk -b cookies -w "\nHTTP %{http_code}\n" https://127.0.0.1:9481/api/v1/hosts/quiet01/events
+{"error":"could not read the change history: no such table: software_events"}
+HTTP 500
+
+$ curl -sk -b cookies -w "\nHTTP %{http_code}\n" https://127.0.0.1:9481/api/v1/hosts/ghost/events
+{"error":"host not found"}
+HTTP 404
+```
+
+A broken read is therefore not "no changes" and not "no such host": the three
+answers are `500`, `404` and `200` with `"events": []`. The tests
+`a_broken_read_is_an_error_not_an_empty_history` (drops `software_events`, needs
+`Err`) and `an_unknown_host_is_not_an_empty_history` (`None` versus
+`Some(vec![])`) cover the same split without a server. The server was stopped
+after the check.
