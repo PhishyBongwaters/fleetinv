@@ -15,9 +15,15 @@ docker cp fleetinv-agents-out:/fleetinv-agent ./dist-agents/
 docker rm fleetinv-agents-out
 ```
 
-Copy the agent binary to the host. That is the whole distribution:
-the fleet CA is embedded in the binary, so there is no `ca.pem` to
-copy and no second file to lose.
+Prebuilt Linux and Windows binaries are also in `dist/` in the repo
+(see `dist/README.md`). Those are generic builds with no CA inside:
+copy the fleet `ca.pem` to the host and pass `--ca-file <path>`, or
+put `ca.pem` in the data dir.
+
+For a build made with `Dockerfile.agent` above, copy the agent binary
+to the host. That is the whole distribution: the fleet CA is embedded
+in the binary, so there is no `ca.pem` to copy and no second file to
+lose.
 
 ## 2. Create an enrollment token
 

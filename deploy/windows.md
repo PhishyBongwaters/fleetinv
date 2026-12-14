@@ -7,6 +7,12 @@ build machine is needed. Build it in a container with
 `cargo build --release -p fleetinv-agent --target x86_64-pc-windows-gnu`
 and a MinGW linker.
 
+Prebuilt binaries are in `dist/` (see `dist/README.md`). A generic
+build like that has no CA embedded, so run it with
+`--ca-file C:\Program Files\fleetinv\ca.pem`, or copy `ca.pem` into
+the data dir. A per-fleet build with `FLEETINV_CA_PEM` needs no
+`ca.pem` at all.
+
 **Status: not run live yet.** The agent compiles for Windows and its
 Windows-shaped data is covered by tests that run on Linux, but no
 Windows report has reached a server. `docs/LIVE-VERIFY.md` records
@@ -18,7 +24,10 @@ run on a real host. Do not claim Windows works before then.
 1. Copy `fleetinv-agent.exe` to `C:\Program Files\fleetinv\`
    (needs admin; if the installer runs non-admin, use a
    user-writable folder such as `C:\Users\<user>\fleetinv\` instead).
-   The fleet CA is embedded in the binary — there is no `ca.pem` to copy.
+   A generic build (for example from `dist/`) has no CA embedded:
+   also copy the fleet `ca.pem` and pass `--ca-file`, or put
+   `ca.pem` in the data dir. A per-fleet build embeds the CA, so it
+   is the binary alone.
 2. Create a low-privilege service account `fleetinv-agent` (not admin).
    Give it read access to `C:\ProgramData\fleetinv-agent\` only.
    HKLM uninstall keys are world-readable; `Get-HotFix` may fail
