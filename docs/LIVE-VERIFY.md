@@ -1095,3 +1095,30 @@ change, so only the failure path moved. Test
 server: a revoked row is `true`, a live row and a missing row are `false`, and a
 dropped table is an `Err` for both checks. The server was stopped after the
 check.
+
+### The History tab in the web UI (2026-12-14)
+
+The UI had no view of the change events, so the issue's questions ("when was
+curl upgraded") needed `curl` with a session cookie. `web/src/App.tsx` now has a
+History tab: a host picker, then one row per change with the from/to version,
+the source and the time, newest first, up to 200. A host in the detail panel has
+a "Show history" button that opens the tab on that host. `api()` also shows the
+server's `error` message for a failed call, instead of the raw JSON body.
+
+Check: `npm run build` in `web/` passes (`tsc -b` and `vite build`). The built
+UI was served by `fleetinv-server` on `127.0.0.1:9493` from a data dir with two
+hosts and five seeded event rows, then opened in the browser:
+
+```
+Hosts tab          2 host(s), web01 selected
+Show history       History tab on web01
+Change history     web01, 5 event(s)
+rows              added git 2.40 dpkg · removed openssl 3.0.16 dpkg
+                  changed curl 8.14.1-2 → 8.14.2-1 dpkg (software)
+                  changed curl 8.14.1-2 → 8.14.2-1 apt (patch)
+                  added finger 2.1 dpkg
+```
+
+The screenshot was taken from that run. The browser console held one message,
+the usual "input should have autocomplete attributes" hint, and no errors. The
+server was stopped after the check.

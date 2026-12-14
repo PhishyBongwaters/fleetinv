@@ -607,9 +607,14 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    They return `Result<bool>` now and `/api/v1/report` answers the generic `500`
    with the cause in the log, while a revoked or expired certificate still gets
    its `401`.
-5. **No UI for history.** The issue's motivating questions ("when was curl
-   upgraded", "which hosts gained a package this week") need `curl` against an
-   admin-session cookie today.
+5. **No UI for history — fixed for one host at a time, still open fleet-wide.**
+   The issue's motivating questions ("when was curl upgraded", "which hosts
+   gained a package this week") needed `curl` against an admin-session cookie.
+   The web UI now has a History tab with a host picker: one row per change
+   (added, removed, changed) with the from/to version, the source and the time,
+   newest first, up to 200. A host in the detail panel has a "Show history"
+   button. "Which hosts gained a package this week" still means opening each
+   host, because the events endpoint takes one hostname.
 6. **The report body limit rejected large hosts — fixed.** axum's default was
    256 KB, so a 3.2 MB report got `413 Failed to buffer the request body:
    length limit exceeded` and a host with about 2000 packages could not report

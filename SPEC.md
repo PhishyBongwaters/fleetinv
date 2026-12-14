@@ -342,8 +342,8 @@ secret scan or has an unsupported version.
 
 ## 12. Web UI
 
-Dashboard, host list/detail, fleet-wide software search,
-patch-status views, enrollment-token admin, client-cert list/revoke,
+Dashboard, host list/detail, per-host change history, fleet-wide software
+search, patch-status views, enrollment-token admin, client-cert list/revoke,
 audit view, CSV export. Read-only except token management.
 
 ## 13. Deployment
