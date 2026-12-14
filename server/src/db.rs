@@ -531,25 +531,29 @@ impl Db {
         purge_on(&mut conn, report_cutoff, audit_cutoff)
     }
 
-    pub fn is_cert_revoked(&self, fingerprint: &str) -> bool {
-        // A connection that cannot be opened is not a revocation signal: TLS
-        // already verified the chain, and the ingest will fail loudly anyway.
-        let Ok(conn) = self.conn() else { return false };
-        let revoked: Option<String> = conn.query_row(
+    /// Whether this certificate is revoked. A certificate that is not in the
+    /// table is `false`: TLS already verified that it chains to the CA. A read
+    /// that fails is an `Err`, because "the read broke" must never look like
+    /// "not revoked" on the route that admits agents.
+    pub fn is_cert_revoked(&self, fingerprint: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let revoked: Option<Option<String>> = conn.query_row(
             "SELECT revoked_at FROM client_certs WHERE fingerprint_sha256 = ?1",
-            params![fingerprint], |r| r.get(0)).ok().flatten();
-        revoked.is_some()
+            params![fingerprint], |r| r.get(0)).optional()?;
+        Ok(revoked.flatten().is_some())
     }
 
-    pub fn cert_expired(&self, fingerprint: &str) -> bool {
-        let Ok(conn) = self.conn() else { return false };
-        let exp: Option<String> = conn.query_row(
+    /// Whether this certificate has expired, by the same rules as
+    /// `is_cert_revoked`: a missing row is `false`, a failed read is an `Err`.
+    pub fn cert_expired(&self, fingerprint: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let exp: Option<Option<String>> = conn.query_row(
             "SELECT expires_at FROM client_certs WHERE fingerprint_sha256 = ?1",
-            params![fingerprint], |r| r.get(0)).ok().flatten();
-        match exp {
+            params![fingerprint], |r| r.get(0)).optional()?;
+        Ok(match exp.flatten() {
             Some(e) => e < fleetinv_common::utc_now(),
-            None => false, // unknown cert: TLS already verified it chains to the CA
-        }
+            None => false,
+        })
     }
 
     /// Change events for one host, newest first. A row is
@@ -649,6 +653,29 @@ mod tests {
         // not drop the rows and look like a host with no changes.
         db.conn().unwrap().execute_batch("DROP TABLE software_events").unwrap();
         assert!(db.events_for_host("web01", 100).is_err());
+    }
+
+    #[test]
+    fn a_failed_certificate_check_is_an_error_not_not_revoked() {
+        let db = open(std::path::Path::new(":memory:")).unwrap();
+        {
+            let conn = db.conn().unwrap();
+            conn.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at, revoked_at) VALUES ('ff','aa','web01','2026-12-01T00:00:00Z','2027-12-01T00:00:00Z','2026-12-02T00:00:00Z')", []).unwrap();
+            conn.execute("INSERT INTO client_certs (fingerprint_sha256, serial_hex, hostname, issued_at, expires_at) VALUES ('ee','bb','web02','2026-12-01T00:00:00Z','2027-12-01T00:00:00Z')", []).unwrap();
+        }
+        // Real answers: revoked, not revoked, not expired, and a certificate
+        // that is not in the table at all.
+        assert!(db.is_cert_revoked("ff").unwrap());
+        assert!(!db.is_cert_revoked("ee").unwrap());
+        assert!(!db.cert_expired("ee").unwrap());
+        assert!(!db.is_cert_revoked("nope").unwrap());
+        assert!(!db.cert_expired("nope").unwrap());
+
+        // Take the table away: both checks must report the problem, not answer
+        // "revoked: no" to the route that admits agents.
+        db.conn().unwrap().execute_batch("DROP TABLE client_certs").unwrap();
+        assert!(db.is_cert_revoked("ff").is_err(), "a failed read must not look like not revoked");
+        assert!(db.cert_expired("ff").is_err(), "a failed read must not look like not expired");
     }
 
     #[test]

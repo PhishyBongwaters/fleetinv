@@ -353,11 +353,21 @@ async fn report(State(state): State<AppState>, headers: HeaderMap,
         return err(StatusCode::UNAUTHORIZED, "client certificate required");
     };
     let fp = fingerprint(cert);
-    if state.db.is_cert_revoked(&fp) {
+    // A certificate check that cannot read the table answers the public 500: it
+    // must not pass as "not revoked" or "not expired" and let an agent in.
+    let revoked = match state.db.is_cert_revoked(&fp) {
+        Ok(revoked) => revoked,
+        Err(e) => return public_error("certificate check", &e),
+    };
+    if revoked {
         state.db.audit("agent", "report_rejected_revoked", &fp, Some(&ip));
         return err(StatusCode::UNAUTHORIZED, "client certificate revoked");
     }
-    if state.db.cert_expired(&fp) {
+    let expired = match state.db.cert_expired(&fp) {
+        Ok(expired) => expired,
+        Err(e) => return public_error("certificate check", &e),
+    };
+    if expired {
         return err(StatusCode::UNAUTHORIZED, "client certificate expired — re-enroll");
     }
     if let Err(e) = check_no_secrets(&body) {
