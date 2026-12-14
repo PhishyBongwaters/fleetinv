@@ -6,7 +6,16 @@ type Patch = { hostname: string; id: string; title?: string; installed: boolean;
 type Token = { id: number; label: string; created_at: string; expires_at: string; used_at?: string; used_by_hostname?: string }
 type Audit = { at: string; actor: string; action: string; detail: string; source_ip: string }
 type Cert = { fingerprint: string; hostname: string; issued_at: string; expires_at: string; revoked_at?: string }
-type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string; report_id: number }
+type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string }
+type HistoryResponse = { hostname: string; events: ChangeEvent[] }
+
+// The API says `version_changed`; the table says "changed" and colours the row.
+function changeLabel(event: ChangeEvent['event']) {
+  return event === 'version_changed' ? 'changed' : event
+}
+function changeColour(event: ChangeEvent['event']) {
+  return event === 'removed' ? 'darkred' : event === 'version_changed' ? '#8a5a00' : 'darkgreen'
+}
 
 async function api(path: string, init?: RequestInit) {
   const r = await fetch(path, { credentials: 'include', ...init })
@@ -41,7 +50,7 @@ export default function App() {
   const [newToken, setNewToken] = useState('')
   const [tokenLabel, setTokenLabel] = useState('')
   const [historyHost, setHistoryHost] = useState('')
-  const [history, setHistory] = useState<ChangeEvent[]>([])
+  const [history, setHistory] = useState<ChangeEvent[] | null>(null)
   const [historyErr, setHistoryErr] = useState('')
 
   async function login(e: React.FormEvent) {
@@ -78,20 +87,19 @@ export default function App() {
 
   async function loadHistory(host: string) {
     setHistoryErr('')
-    setHistory([])
-    if (!host) return
+    setHistory(null) // null is "loading": the old host's rows must not show here
     try {
-      const r = await api(`/api/v1/hosts/${encodeURIComponent(host)}/events?limit=200`)
+      const r: HistoryResponse = await api(`/api/v1/hosts/${encodeURIComponent(host)}/events?limit=200`)
       setHistory(r.events)
     } catch (e) {
       setHistoryErr(e instanceof Error ? e.message : String(e))
     }
   }
-  useEffect(() => { if (loggedIn && tab === 'history' && historyHost) loadHistory(historyHost) }, [loggedIn, tab, historyHost])
-  // The host picked in the list is the natural first history pick.
+  // The host chosen in the picker, else the one open in the list, else the first.
+  const historyTarget = historyHost || selected || hosts[0]?.hostname || ''
   useEffect(() => {
-    if (tab === 'history' && !historyHost && hosts.length > 0) setHistoryHost(selected || hosts[0].hostname)
-  }, [tab, hosts, selected, historyHost])
+    if (loggedIn && tab === 'history' && historyTarget) loadHistory(historyTarget)
+  }, [loggedIn, tab, historyTarget])
 
   if (!loggedIn) {
     return <main style={{ maxWidth: 420, margin: '80px auto', fontFamily: 'system-ui, sans-serif' }}>
@@ -204,31 +212,33 @@ export default function App() {
         One row per change between two reports: a package or patch added, removed or with a different version.
         A host that reported the same inventory twice has no new rows. Newest first, up to 200.
       </p>
-      <p>
-        <select value={historyHost} onChange={e => setHistoryHost(e.target.value)}>
-          {!historyHost && <option value="">Choose a host…</option>}
-          {hosts.map(h => <option key={h.hostname} value={h.hostname}>{h.hostname}</option>)}
-        </select>{' '}
-        <button onClick={() => loadHistory(historyHost)}>Refresh</button>
-        {history.length > 0 && <span style={{ color: '#666', fontSize: 13 }}> — {history.length} event(s)</span>}
-      </p>
-      {historyErr && <p style={{ color: 'darkred' }}>{historyErr}</p>}
-      {!historyErr && historyHost && history.length === 0 && <p>No change events for this host yet.</p>}
-      {history.length > 0 && <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead><tr><th align="left">When</th><th align="left">Change</th><th align="left">Kind</th><th align="left">Package / patch</th><th align="left">From</th><th align="left">To</th><th align="left">Source</th></tr></thead>
-        <tbody>{history.map((e, i) => (
-          <tr key={i}>
-            <td>{e.at}</td>
-            <td style={{ color: e.event === 'removed' ? 'darkred' : e.event === 'version_changed' ? '#8a5a00' : 'darkgreen' }}>
-              {e.event === 'version_changed' ? 'changed' : e.event}
-            </td>
-            <td>{e.kind}</td>
-            <td>{e.id}</td>
-            <td>{e.from_version || '—'}</td>
-            <td>{e.to_version || '—'}</td>
-            <td>{e.source}</td>
-          </tr>))}</tbody>
-      </table>}
+      {hosts.length === 0
+        ? <p>No hosts yet. Enroll one (Tokens tab) and its events appear here after its second report.</p>
+        : <>
+          <p>
+            <select aria-label="Host" value={historyTarget} onChange={e => setHistoryHost(e.target.value)}>
+              {hosts.map(h => <option key={h.hostname} value={h.hostname}>{h.hostname}</option>)}
+            </select>{' '}
+            <button onClick={() => loadHistory(historyTarget)}>Refresh</button>
+            {history && history.length > 0 && <span style={{ color: '#666', fontSize: 13 }}> — {history.length} event(s)</span>}
+          </p>
+          {historyErr ? <p style={{ color: 'darkred' }}>{historyErr}</p>
+            : history === null ? <p>Loading…</p>
+            : history.length === 0 ? <p>No change events for this host yet.</p>
+            : <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead><tr><th align="left">When</th><th align="left">Change</th><th align="left">Kind</th><th align="left">Package / patch</th><th align="left">From</th><th align="left">To</th><th align="left">Source</th></tr></thead>
+              <tbody>{history.map(e => (
+                <tr key={`${e.at}-${e.kind}-${e.id}-${e.source}`}>
+                  <td>{e.at}</td>
+                  <td style={{ color: changeColour(e.event) }}>{changeLabel(e.event)}</td>
+                  <td>{e.kind}</td>
+                  <td>{e.id}</td>
+                  <td>{e.from_version || '—'}</td>
+                  <td>{e.to_version || '—'}</td>
+                  <td>{e.source}</td>
+                </tr>))}</tbody>
+            </table>}
+        </>}
     </>}
 
     {tab === 'audit' && <>
