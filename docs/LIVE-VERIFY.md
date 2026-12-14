@@ -1067,3 +1067,31 @@ An admin request that gets as far as a handler still shows the cause, as the
 `hosts` line above does. The failed database open could not be forced on a live
 server (SQLite creates the file again), so that arm rests on the code and not on
 a capture. The server was stopped after the check.
+
+### The certificate check on `/api/v1/report` (2026-12-14)
+
+`Db::is_cert_revoked` and `Db::cert_expired` ended in `.ok()`, so a failed read
+of `client_certs` answered `false` — the same answer as "in the table and not
+revoked". A revoked certificate was therefore admitted whenever that read
+broke. Both now return `Result<bool>`, and `/api/v1/report` answers the generic
+`500` and logs `fleetinv-server: certificate check failed (public route):
+<cause>`. A revoked or expired certificate still gets its `401`.
+
+Live check: a fresh data dir `/tmp/evcert`, `fleetinv-server` on
+`127.0.0.1:9492` (HTTPS only, so `curl -k`), one enrolled client cert:
+
+```
+report, healthy cert       200  {"host":"quiet01","status":"ok"}
+report, cert revoked       401  {"error":"client certificate revoked"}
+report, cert expired       401  {"error":"client certificate expired — re-enroll"}
+after DROP TABLE client_certs
+report                     500  {"error":"server error, try again later"}
+```
+
+The log held `fleetinv-server: certificate check failed (public route): no such
+table: client_certs`. The three `401`/`200` answers are the same as before the
+change, so only the failure path moved. Test
+`a_failed_certificate_check_is_an_error_not_not_revoked` covers it without a
+server: a revoked row is `true`, a live row and a missing row are `false`, and a
+dropped table is an `Err` for both checks. The server was stopped after the
+check.

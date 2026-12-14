@@ -601,7 +601,12 @@ Neither change below comes from issue #1, so the verdict counts stay at 26 DONE
    the same generic `500` with the cause in the server log. The certificate
    issuance on `/enroll` still sent `cert issuance failed: <cause>` to an
    anonymous caller, where the cause can carry a file path; it now answers the
-   generic message and logs the cause.
+   generic message and logs the cause. Last, `Db::is_cert_revoked` and
+   `Db::cert_expired` answered `false` when their read failed, so a revoked
+   certificate passed as "not revoked" whenever the `client_certs` read broke.
+   They return `Result<bool>` now and `/api/v1/report` answers the generic `500`
+   with the cause in the log, while a revoked or expired certificate still gets
+   its `401`.
 5. **No UI for history.** The issue's motivating questions ("when was curl
    upgraded", "which hosts gained a package this week") need `curl` against an
    admin-session cookie today.

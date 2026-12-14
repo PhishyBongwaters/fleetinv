@@ -309,9 +309,12 @@ Versioned REST under `/api/v1`:
   — `server error, try again later` — and prints the cause to the server log, so
   a reply to an agent or an anonymous caller never names tables, columns or
   files. That covers a failed token lookup or certificate issuance on `/enroll`,
-  the admin session write and the ingest write, and also the session lookup in
-  front of an admin route and a database open failure, because no session is
-  verified at that point. Admin routes keep the cause in the body.
+  the admin session write, the ingest write and the certificate revocation and
+  expiry check that gates `/api/v1/report`, and also the session lookup in front
+  of an admin route and a database open failure, because no session is verified
+  at that point. Admin routes keep the cause in the body. A check that cannot
+  read its row answers this `500` and never counts as "not revoked" or "not
+  expired".
 - Admin enrollment-token CRUD, client-cert list/revoke, login/logout.
 - `GET /api/v1/health` — no auth.
 
