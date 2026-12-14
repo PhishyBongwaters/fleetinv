@@ -25,7 +25,7 @@ use db::Db;
 use fleetinv_common::{check_no_secrets, Report};
 use futures_util::future::BoxFuture;
 use rand::RngCore;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use rustls::{pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}, RootCertStore, ServerConfig};
 use rustls::server::WebPkiClientVerifier;
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,33 @@ where
     Ok(out)
 }
 
+/// The first row of one query, or `None` when it matches nothing. A failed
+/// prepare, query or decode is an `Err`, so "no such row" and "the read broke"
+/// stay different answers (§9).
+fn query_one<T, P, F>(conn: &rusqlite::Connection, sql: &str, params: P, map: F)
+    -> std::result::Result<Option<T>, rusqlite::Error>
+where
+    P: rusqlite::Params,
+    F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    conn.query_row(sql, params, map).optional()
+}
+
+/// One row for a handler: a read that fails answers 500, and `None` still means
+/// "no such row" for the caller to answer 401 or 404.
+/// Use as `let row = db_row!(conn, SQL, params![x], |r| r.get(0));`.
+macro_rules! db_row {
+    ($conn:expr, $sql:expr, $params:expr, $map:expr) => {
+        match query_one(&$conn, $sql, $params, $map) {
+            Ok(row) => row,
+            Err(e) => return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not read the database: {e}"),
+            ),
+        }
+    };
+}
+
 /// Rows for a handler: a read that fails answers 500, never a short list.
 /// Use as `let rows = db_rows!(conn, SQL, params![x], |r| Ok(json!({..})));`.
 macro_rules! db_rows {
@@ -233,11 +260,13 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, 
     let conn = state.db.conn().map_err(|e| {
         err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database unavailable: {e}"))
     })?;
-    let row: Option<(String, String)> = {
-        conn.query_row(
-            "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
-            params![hash], |r| Ok((r.get(0)?, r.get(1)?))).ok()
-    };
+    // A broken read is a 500, not "not logged in": the caller must not re-login
+    // or drop its cookie because the database failed.
+    let row: Option<(String, String)> = query_one(&conn,
+        "SELECT username, expires_at FROM sessions WHERE token_hash = ?1",
+        params![hash], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not read the database: {e}")))?;
     match row {
         Some((user, exp)) if exp > fleetinv_common::utc_now() => Ok(user),
         _ => Err(err(StatusCode::UNAUTHORIZED, "session expired or invalid")),
@@ -260,9 +289,9 @@ async fn enroll(State(state): State<AppState>, headers: HeaderMap,
     let hash = sha256_hex(&req.token);
     let row: Option<(i64, String, String)> = {
         let conn = db_conn!(state);
-        conn.query_row(
+        db_row!(conn,
             "SELECT id, expires_at, used_at FROM enrollment_tokens WHERE token_hash = ?1",
-            params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default()))).ok()
+            params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_default())))
     };
     let Some((id, expires_at, used_at)) = row else {
         state.db.audit("enroll", "enroll_failed", "unknown token", Some(&ip));
@@ -488,7 +517,7 @@ async fn list_hosts(State(state): State<AppState>, headers: HeaderMap) -> Respon
 async fn host_detail(State(state): State<AppState>, headers: HeaderMap, Path(hostname): Path<String>) -> Response {
     if let Err(r) = require_admin(&state, &headers).await { return r; }
     let conn = db_conn!(state);
-    let host_id: Option<i64> = conn.query_row("SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0)).ok();
+    let host_id: Option<i64> = db_row!(conn, "SELECT id FROM hosts WHERE hostname = ?1", params![hostname], |r| r.get(0));
     let Some(host_id) = host_id else { return err(StatusCode::NOT_FOUND, "host not found"); };
     let software: Vec<serde_json::Value> = db_rows!(conn,
         "SELECT name_raw, name_normalized, package_id, version, publisher, install_date, source FROM software WHERE host_id = ?1 ORDER BY name_normalized",
@@ -780,7 +809,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_write, query_rows};
+    use super::{execute_write, query_one, query_rows};
 
     #[test]
     fn a_failed_row_read_is_an_error_not_an_empty_list() {
@@ -803,6 +832,28 @@ mod tests {
 
         let ok: Vec<String> = query_rows(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(ok, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_row_lookup_is_an_error_not_none() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (n TEXT NOT NULL)").unwrap();
+
+        // No matching row is `None`: "no such token, session or host".
+        let none: Option<String> = query_one(&conn, "SELECT n FROM t WHERE n = ?1", rusqlite::params!["x"], |r| r.get(0)).unwrap();
+        assert!(none.is_none());
+
+        // A query that cannot run is an error, not `None`.
+        let broken: Result<Option<String>, _> = query_one(&conn, "SELECT n FROM missing WHERE n = ?1", rusqlite::params!["x"], |r| r.get(0));
+        assert!(broken.is_err(), "a failed lookup must not look like no row");
+
+        // A row that does not decode is an error too.
+        conn.execute("INSERT INTO t (n) VALUES ('x')", []).unwrap();
+        let undecodable: Result<Option<i64>, _> = query_one(&conn, "SELECT n FROM t", [], |r| r.get(0));
+        assert!(undecodable.is_err(), "a bad row must not look like no row");
+
+        let some: Option<String> = query_one(&conn, "SELECT n FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(some, Some("x".to_string()));
     }
 
     #[test]
