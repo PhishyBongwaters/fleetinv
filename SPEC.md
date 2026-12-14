@@ -150,8 +150,12 @@ so a low-priv agent reports it as `unknown` — by design.)
 
 ### 7.2 OS
 
-Windows: version/build/edition via registry + OS APIs. Linux:
-`/etc/os-release`, kernel, arch.
+Windows: version/build/edition via registry + OS APIs. `os.build` is
+`CurrentBuild` (or `CurrentBuildNumber`) plus `UBR` from
+`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, for example
+`19045.4780`; `UBR` is the revision a cumulative update adds, so that pair
+is the cumulative-update level of the host. Linux: `/etc/os-release`,
+kernel, arch.
 
 ### 7.3 Installed software
 
@@ -166,7 +170,37 @@ Windows: version/build/edition via registry + OS APIs. Linux:
 
 ### 7.4 Patch status
 
-- Windows: KB list (`Get-HotFix`) + reboot-pending flag (CBS markers).
+- Windows: KB list (`Get-HotFix`) + reboot-pending flag (CBS markers),
+  plus the cumulative-update level and the last monthly cumulative
+  update that installed:
+  - `os.build` is the level from §7.2. `collectors` carries it as
+    `os-build`.
+  - The newest CBS `Package_for_RollupFix~…` package whose `CurrentState`
+    is exactly `0x70` (installed) gives one patch row: `id` is the build
+    revision in the package name (`19045.4780`), `installed_on` is the
+    `InstallTimeHigh`/`InstallTimeLow` FILETIME as a UTC timestamp,
+    `source` is `cbs-rollup` and `status` is `installed`. `collectors`
+    carries it as `cbs-rollup`.
+  - A staged (`0x20`), install-pending (`0x60`), uninstall-pending
+    (`0x50`), resolved (`0x10`), not-applied (`0x0`) or any other state is
+    skipped, so an update that has not completed is never reported as
+    installed, and a newer skipped revision never wins over an older
+    installed one. When rollup packages exist but none is installed, the
+    `cbs-rollup` collector value names the states it skipped.
+  - The package name carries no KB number, so the KB rows still come from
+    `Get-HotFix`. Pending updates are still not reported on Windows in
+    v1 (recorded in `docs/payloads.md`). **Decision (issue #1 §3): accepted
+    for v1.** `Get-HotFix` has no pending-update query, so a Windows
+    patches array lists installed updates only. An operator must read that
+    as "not collected", not "nothing pending", and cannot compare its
+    pending count with a Linux host's.
+  - **Unverified:** the `winreg` reads have not run on a Windows host and
+    have not been compiled in the build VM (no mingw), so the key paths
+    and the `CurrentState` values a real host writes are unchecked. Only
+    the pure helpers are tested (package name → build revision, the state
+    choice, the skipped-state text, FILETIME → UTC). The first real check
+    is `deploy/windows-live-test.ps1` on a host, recorded in
+    `docs/LIVE-VERIFY.md`.
 - Linux: pending updates from `apt` / `dnf` / `yum` check-only modes
   where available, otherwise `unknown` — never assume patched.
   Installed patches are also reported, from read-only logs:
@@ -174,6 +208,24 @@ Windows: version/build/edition via registry + OS APIs. Linux:
   with `/var/log/apt/history.log` as fallback. Both logs rotate, so
   the installed list is bounded by log retention. If neither log is
   readable, installed-patch status is `unknown` — never invented.
+
+#### 7.4.1 Unknown status is carried as a visible row (decided)
+
+When pending-update status cannot be determined, the agent reports it in
+`collectors` as `patch-status = unknown: …` **and** pushes one inventory row:
+`PatchItem { id: "patch-status", source: "unknown", status: Some("unknown") }`.
+The Windows agent uses the same row when `Get-HotFix` fails.
+
+That row deliberately reaches `reports.patch_count`, `GET /api/v1/patches`,
+host detail and `/api/v1/export.csv`. It looks like an inventory item, and it
+is one: the alternative is a silent absence, which reads as "fully patched"
+and is exactly what this spec forbids. The row is self-labelling — id
+`patch-status`, source `unknown`, status `unknown` — so a consumer can filter
+it out of a count, but cannot miss it.
+
+Decision recorded for issue #1 §2: the carrier stays the sentinel row — no
+separate "unknown" column. A consumer that counts patches shows the row, or
+subtracts the `source = 'unknown'` rows.
 
 ### 7.5 Integrity rules
 
@@ -210,15 +262,28 @@ patch status (`installed` / `pending` / `unknown`). The snapshot
 tables are never read as history; the event tables are.
 
 Schema migrations: `PRAGMA user_version` gates upgrades. v1 adds
-the event tables. A fresh database is created at v1; an existing
+the event tables, v2 adds the per-report `agent_version` /
+`collectors_json` columns, v3 adds the retention indexes on
+`reports(received_at)`, `reports(host_id, id)` and `audit_log(at)`.
+A fresh database is created at the current version; an existing
 database is upgraded in place with its rows kept. WAL is enabled
-(`PRAGMA journal_mode=WAL`) so reads do not block behind ingest.
+(`PRAGMA journal_mode=WAL`) and every request gets its own connection
+(`Db::conn()`, pooled, at most 16 idle), so a read never waits behind
+an ingest write. A `:memory:` database keeps one shared connection
+because a second one would be a different database. Writers use
+immediate transactions and a 5 s busy timeout, so a second ingest
+waits for the first instead of failing on a lock.
 
 ## 9. API
 
 Versioned REST under `/api/v1`:
 
 - `POST /api/v1/report` — host report ingestion (mTLS, CN = hostname).
+  Largest body: 8 MiB (`REPORT_BODY_LIMIT` in `server/src/main.rs`), about
+  50000 packages. axum's 256 KB default rejected a host with about 2000
+  packages. A larger body gets `413` before parsing; the agent treats a 4xx as
+  permanent and does not queue it, except `408` and `429` (the server was busy),
+  which it queues and retries on the next run.
 - `POST /api/v1/enroll` — one-time token → client cert.
 - `GET /api/v1/hosts`, `GET /api/v1/hosts/:hostname`,
   `GET /api/v1/hosts/:hostname/events?limit=` (change events, newest
@@ -270,11 +335,24 @@ clients use.
 
 - Backup: copy the SQLite file + config + CA files (server stopped).
   CA key backup is separate — see `deploy/ca-backup.sh`.
-- Structured logging without secrets (server logs to stdout;
-  agent logs to stderr / journal).
-- Retention: latest report per host is the current view; report
-  rows are kept for history. Configurable retention (purge by age)
-  is a follow-up, not v1.
+- Structured logging without secrets (server logs to stdout; the agent
+  prints to stdout/stderr and also appends every line, with a UTC
+  timestamp, to `agent.log` in its data dir — a Windows Scheduled Task
+  keeps no console output. Rotation at 1 MiB, one old file kept;
+  `--dry-run` writes no log).
+- Retention: latest report per host is the current view; older
+  report rows are kept for history until the window passes.
+  `--retention-days` / `FLEETINV_RETENTION_DAYS` (default 180, `0`
+  keeps everything) purges old reports, their software/patches rows
+  and their `software_events` / `patch_events` rows. `audit_log` has
+  its own, longer window (`--audit-retention-days`, default 365)
+  because it is a compliance artefact. The newest report per host is
+  never purged. The purge runs on its own SQLite connection, never on
+  the request path, and deletes in batches of 500 rows — one short
+  transaction each, behind a busy timeout, so an ingest waits for a
+  batch rather than for the whole run or for a lock error. Each run
+  logs rows removed per table. No `VACUUM`: freed pages are reused, so
+  the file stops growing but does not shrink.
 
 ## 15. Testing
 
@@ -329,8 +407,11 @@ Final tree — see §5 above.
   fleetinv / 127.0.0.1; set it to the real hostname/IP clients use,
   so clients need no hosts-file edits). An existing server cert is reused as-is — a
   changed SAN list takes effect only after deleting
-  `server-cert.pem` + `server-key.pem` and restarting. Agents pin
-  the CA, not the leaf.
+  `server-cert.pem` + `server-key.pem` and restarting. At startup the
+  server compares the stored certificate's SANs with the configured
+  list and prints a warning when they differ, naming the missing and
+  extra names and the regeneration steps. Agents pin the CA, not the
+  leaf.
 - Client certs 90 days, CN = hostname. Revocation is a server-side
   blocklist checked on every report (no CRL file in v1).
 - Enrollment tokens single-use, default 24 h, max 7 days.
