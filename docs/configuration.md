@@ -12,10 +12,59 @@
 | `FLEETINV_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` for the audit-log source IP. Only enable when a reverse proxy you control sets the header; otherwise the header is client-controlled and ignored. |
 | `FLEETINV_RETENTION_DAYS` | `180` | Delete inventory history older than this many days: old reports, their software/patch rows and both change-event tables. Each host's newest report is kept. `0` keeps everything. |
 | `FLEETINV_AUDIT_RETENTION_DAYS` | `365` | Delete audit-log rows older than this many days. Separate from inventory because the audit log is a compliance record. `0` keeps everything. |
+| `FLEETINV_CVE_ENABLED` | `false` | Turn on the CVE module (below). While off, the server is exactly the visibility-only inventory. |
+| `NVD_API_KEY` | — | NVD API key for the CVE module. Optional: without one it still works, paced to NVD's keyless rate limit (5 requests / 30 s instead of 50). Never logged or returned by the API. |
+| `FLEETINV_CVE_REFRESH_HOURS` | `24` | Hours before a cached NVD answer is re-fetched. Also how new CVEs for unchanged packages get picked up. |
 
 Set `FLEETINV_SERVER_SANS` to the real hostname/IP clients use (for example `fleetinv.example.com,10.0.0.5`) — the server certificate must cover it, so clients need no hosts-file edits.
 
 The server certificate is created once and then reused. When the stored certificate's SANs differ from the configured list, the server prints a `WARNING: the stored server certificate SANs differ from --server-sans` line at startup and lists the missing names. To apply the new list, stop the server, delete `server-cert.pem` and `server-key.pem`, and start it again. Agents pin the CA, so they do not re-enroll.
+
+## CVE module
+
+Off unless `FLEETINV_CVE_ENABLED=1`. While on, a background task maps
+installed packages to CPE names through curated mappings (a seed file
+ships with the server; admin overrides live in the database), asks the
+NVD API which CVEs name that exact CPE version, and stores findings
+with evidence. Report ingest never waits on NVD: it only marks the
+fleet dirty, and the sync task drains it, rate-limited. The web UI
+gains a **vuln** tab; the same data is under `/api/v1/vuln/*`
+(admin session required, like every other read):
+
+| Endpoint | Answers |
+|---|---|
+| `GET /api/v1/vuln/summary` | Enabled, last sync, last error, finding counts by state/severity |
+| `GET /api/v1/vuln/groups` | Findings grouped by product + fixed version — one row per upgrade action (`?state=unknown` for the ungraded pile) |
+| `GET /api/v1/vuln/hosts/{hostname}` | Every open finding for one host, with evidence |
+| `GET /api/v1/vuln/cve/{cve_id}` | Every host a CVE currently touches |
+| `GET /api/v1/vuln/coverage` | How much of the fleet the mappings cover, and the top unmapped packages |
+| `GET/POST /api/v1/vuln/mappings` | List mappings; add/replace an admin mapping |
+| `POST /api/v1/vuln/mappings/{id}/enabled?enabled=0\|1` | Disable/enable a mapping |
+| `POST /api/v1/vuln/sync` | Sync now (background; watch `summary`) |
+
+Grading is deliberately conservative:
+
+- **confirmed** — a vendor/upstream package inside a CVE's version range.
+- **possible** — a distro-rebuilt package whose upstream version is in
+  range. Debian backports fixes without changing the upstream version,
+  so this is not proof of exposure; a pending patch for the same
+  package is the actionable signal, and applying that pending distro
+  revision resolves the finding.
+- **unknown** — the CVE's NVD criteria carry no version range at all
+  (version `*`). These are stored for inspection but never counted as
+  exposure; without this rule a current Firefox "has" CVEs from 2007.
+
+Zero CVEs for a mapped product means NVD named none for that version —
+not proof the product is clean. That is why adding a mapping validates
+the CPE name against the NVD CPE dictionary and rejects names that are
+not in it (a wrong name returns zero forever and looks exactly like
+clean). `force=true` on the POST stores a mapping unvalidated, for
+offline installs; it is recorded as unvalidated.
+
+Findings keep history: first/last seen, and a resolved stamp with a
+reason when the installed version leaves the range or the pending
+distro revision lands. A failed NVD fetch never resolves findings —
+only an evaluated answer can.
 
 ## Retention
 

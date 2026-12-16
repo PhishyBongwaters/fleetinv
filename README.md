@@ -46,6 +46,7 @@ See [docs/enroll.md](docs/enroll.md) for the full steps, including Windows. The 
 - Offline queue: reports are queued encrypted and sent on the next run
 - mTLS enrollment: one-time token, per-host client certificate
 - Web UI: hosts, software search, patch status, tokens, certificates, audit log, CSV export
+- Optional CVE module (`FLEETINV_CVE_ENABLED=1`): NVD lookup for mapped products, findings graded confirmed / possible / unknown with evidence, grouped by upgrade action — see [docs/configuration.md](docs/configuration.md)
 
 ## Documentation
 

@@ -10,6 +10,18 @@ type Cert = { fingerprint: string; hostname: string; issued_at: string; expires_
 // One change between two reports. The fleet endpoint adds `hostname` to each row.
 type ChangeEvent = { kind: 'software' | 'patch'; id: string; source: string; event: 'added' | 'removed' | 'version_changed'; from_version?: string; to_version?: string; at: string; hostname?: string }
 type EventsResponse = { events: ChangeEvent[] }
+// CVE module (off unless FLEETINV_CVE_ENABLED): summary gates the tab.
+type VulnSummary = { enabled: boolean; api_key_set?: boolean; sync_running?: boolean; last_sync?: string; last_error?: string; findings_by_state?: Record<string, number>; hosts_affected?: number; mappings_enabled?: number }
+type VulnGroup = { label: string; installed_version: string; fixed_version?: string; state: 'confirmed' | 'possible' | 'unknown'; cve_count: number; max_cvss?: number; hosts: string[]; pending_patch: boolean; first_seen: string }
+type VulnCoverage = { software_rows: number; mapped_targets: number; mappings_matching: number; mappings_enabled: number; unmapped_library_packages: number; top_unmapped: { package_id: string; source: string; hosts: number; rows: number }[] }
+
+function vulnBadge(state: VulnGroup['state']) {
+  return state === 'confirmed' ? 'badge bad' : state === 'possible' ? 'badge warn' : 'badge dim'
+}
+function cvssBadge(score?: number) {
+  if (score === undefined || score === null) return 'badge dim'
+  return score >= 9 ? 'badge bad' : score >= 7 ? 'badge warn' : 'badge info'
+}
 
 // `YYYY-MM-DD` for a day counted from today, for the date inputs.
 function dayOffset(days: number) {
@@ -76,7 +88,7 @@ export default function App() {
   const [user, setUser] = useState('')
   const [pass, setPass] = useState('')
   const [err, setErr] = useState('')
-  const [tab, setTab] = useState<'hosts' | 'history' | 'software' | 'patches' | 'tokens' | 'audit'>('hosts')
+  const [tab, setTab] = useState<'hosts' | 'vuln' | 'history' | 'software' | 'patches' | 'tokens' | 'audit'>('hosts')
   const [hosts, setHosts] = useState<Host[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [detail, setDetail] = useState<{ agent_version?: string; collectors?: Record<string, string>; software: Software[]; patches: Patch[] } | null>(null)
@@ -97,6 +109,10 @@ export default function App() {
   const [historyName, setHistoryName] = useState('')
   const [history, setHistory] = useState<ChangeEvent[] | null>(null)
   const [historyErr, setHistoryErr] = useState('')
+  const [vuln, setVuln] = useState<VulnSummary | null>(null)
+  const [vulnGroups, setVulnGroups] = useState<VulnGroup[]>([])
+  const [vulnCoverage, setVulnCoverage] = useState<VulnCoverage | null>(null)
+  const [vulnErr, setVulnErr] = useState('')
 
   async function login(e: React.FormEvent) {
     e.preventDefault()
@@ -114,11 +130,25 @@ export default function App() {
       setTokens(await api('/api/v1/admin/tokens'))
       setCerts(await api('/api/v1/admin/certs'))
       setAudit(await api('/api/v1/audit'))
+      // The CVE tab exists only while the module is on.
+      const summary: VulnSummary = await api('/api/v1/vuln/summary')
+      setVuln(summary)
+      if (summary.enabled) {
+        setVulnGroups((await api('/api/v1/vuln/groups')).groups)
+        setVulnCoverage(await api('/api/v1/vuln/coverage'))
+      }
     } catch { setLoggedIn(false) }
   }
   useEffect(() => { if (loggedIn) loadAll() }, [loggedIn])
   useEffect(() => { if (selected) api(`/api/v1/hosts/${encodeURIComponent(selected)}`).then(setDetail).catch(() => setDetail(null)) }, [selected])
 
+  async function syncVuln() {
+    setVulnErr('')
+    try {
+      await api('/api/v1/vuln/sync', { method: 'POST' })
+      loadAll()
+    } catch (e) { setVulnErr(e instanceof Error ? e.message : String(e)) }
+  }
   async function searchSoftware() { setSoftware(await api(`/api/v1/software?q=${encodeURIComponent(q)}`)) }
   async function filterPatches() { setPatches(await api(`/api/v1/patches${patchFilter ? `?status=${patchFilter}` : ''}`)) }
   async function createToken() {
@@ -212,7 +242,7 @@ export default function App() {
     </section>
 
     <nav className="tabs">
-      {(['hosts', 'history', 'software', 'patches', 'tokens', 'audit'] as const).map(t => (
+      {(['hosts', ...(vuln?.enabled ? ['vuln' as const] : []), 'history', 'software', 'patches', 'tokens', 'audit'] as const).map(t => (
         <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>{t}</button>
       ))}
     </nav>
@@ -343,6 +373,63 @@ export default function App() {
           <td>{c.revoked_at ? <span className="badge bad">{c.revoked_at}</span> : <span className="badge ok">active</span>}</td>
           <td>{!c.revoked_at && <button className="btn small danger" onClick={() => revokeCert(c.fingerprint)}>Revoke</button>}</td></tr>))}</tbody>
       </table></div>
+    </>}
+
+    {tab === 'vuln' && vuln?.enabled && <>
+      <h2>CVE exposure</h2>
+      <p className="muted">
+        NVD lookup for mapped products, grouped by upgrade action.
+        <strong> Confirmed</strong> = vendor package inside a CVE's version range.
+        <strong> Possible</strong> = distro package whose upstream version is in range; a backported fix may already cover it, so a pending patch is the actionable signal.
+        CVEs whose NVD criteria carry no version range grade <em>unknown</em> and are never counted here
+        ({vuln.findings_by_state?.unknown ?? 0} right now).
+      </p>
+      <div className="toolbar">
+        <button className="btn primary" onClick={syncVuln} disabled={vuln.sync_running}>
+          {vuln.sync_running ? 'Sync running…' : 'Sync now'}
+        </button>
+        <span className="muted">
+          Last sync {vuln.last_sync ? `${relativeTime(vuln.last_sync)} (${vuln.last_sync})` : 'never'} ·
+          {' '}{vuln.findings_by_state?.confirmed ?? 0} confirmed · {vuln.findings_by_state?.possible ?? 0} possible ·
+          {' '}{vuln.hosts_affected ?? 0} host(s) affected · NVD key {vuln.api_key_set ? 'set' : 'not set (keyless pacing)'}
+        </span>
+      </div>
+      {vuln.last_error && <p className="error">Last sync error: {vuln.last_error}</p>}
+      {vulnErr && <p className="error">{vulnErr}</p>}
+      {vulnGroups.length === 0
+        ? <div className="panel"><p>No confirmed or possible findings. Either the fleet is clean for every mapped product, or no sync has landed yet — check the last-sync time above.</p></div>
+        : <div className="table-wrap"><table>
+          <thead><tr><th>Product</th><th>Installed</th><th>Fixed in</th><th>State</th><th className="num">CVEs</th><th className="num">Max CVSS</th><th>Hosts</th><th>Pending patch</th></tr></thead>
+          <tbody>{vulnGroups.map((g, i) => (
+            <tr key={i}>
+              <td>{g.label}</td>
+              <td className="mono">{g.installed_version}</td>
+              <td className="mono">{g.fixed_version || '—'}</td>
+              <td><span className={vulnBadge(g.state)}>{g.state}</span></td>
+              <td className="num">{g.cve_count}</td>
+              <td className="num"><span className={cvssBadge(g.max_cvss)}>{g.max_cvss?.toFixed(1) ?? '—'}</span></td>
+              <td>{g.hosts.join(', ')}</td>
+              <td>{g.pending_patch ? <span className="badge warn">pending</span> : ''}</td>
+            </tr>))}</tbody>
+        </table></div>}
+      {vulnCoverage && <>
+        <h3>Mapping coverage</h3>
+        <p className="muted">
+          {vulnCoverage.mappings_matching} of {vulnCoverage.mappings_enabled} enabled mappings match something installed ·
+          {' '}{vulnCoverage.mapped_targets} product instances checked of {vulnCoverage.software_rows} software rows ·
+          {' '}{vulnCoverage.unmapped_library_packages} unmapped library packages (not listed).
+          Zero CVEs for a mapped product means NVD named none for that version — not proof of clean.
+        </p>
+        {vulnCoverage.top_unmapped.length > 0 && <div className="table-wrap"><table>
+          <thead><tr><th>Top unmapped package</th><th>Source</th><th className="num">Hosts</th><th className="num">Rows</th></tr></thead>
+          <tbody>{vulnCoverage.top_unmapped.slice(0, 15).map(u => (
+            <tr key={`${u.source}-${u.package_id}`}>
+              <td className="mono">{u.package_id}</td>
+              <td><span className="badge dim">{u.source}</span></td>
+              <td className="num">{u.hosts}</td><td className="num">{u.rows}</td>
+            </tr>))}</tbody>
+        </table></div>}
+      </>}
     </>}
 
     {tab === 'history' && <>

@@ -1,0 +1,457 @@
+{
+  "comment": "Seed package->CPE mappings for the fleetinv CVE module. match_source+match_package_id, or match_name_exact / match_name_prefix against name_raw. version_rule: debian (strip epoch/revision), raw, or name (extract x.y.z from name_raw). direct: vendor/upstream package, so a range match is confirmed; otherwise possible (distro backports). min_cve_year drops CVEs published before that year (version scheme changes). Admin overrides live in vuln_mappings.",
+  "entries": [
+    {
+      "label": "OpenSSL",
+      "cpe": "openssl:openssl",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "openssl"
+    },
+    {
+      "label": "OpenSSH server",
+      "cpe": "openbsd:openssh",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "openssh-server"
+    },
+    {
+      "label": "Docker Engine",
+      "cpe": "docker:docker",
+      "version_rule": "debian",
+      "direct": true,
+      "match_source": "dpkg",
+      "match_package_id": "docker-ce"
+    },
+    {
+      "label": "containerd",
+      "cpe": "linuxfoundation:containerd",
+      "version_rule": "debian",
+      "direct": true,
+      "match_source": "dpkg",
+      "match_package_id": "containerd.io"
+    },
+    {
+      "label": "Python",
+      "cpe": "python:python",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "python3"
+    },
+    {
+      "label": "Node.js (Debian)",
+      "cpe": "nodejs:node.js",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "nodejs"
+    },
+    {
+      "label": "Git (Debian)",
+      "cpe": "git:git",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "git"
+    },
+    {
+      "label": "curl",
+      "cpe": "haxx:curl",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "curl"
+    },
+    {
+      "label": "sudo",
+      "cpe": "sudo_project:sudo",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "sudo"
+    },
+    {
+      "label": "systemd",
+      "cpe": "systemd_project:systemd",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "systemd"
+    },
+    {
+      "label": "glibc",
+      "cpe": "gnu:glibc",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libc6"
+    },
+    {
+      "label": "bash",
+      "cpe": "gnu:bash",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "bash"
+    },
+    {
+      "label": "Firefox ESR",
+      "cpe": "mozilla:firefox_esr",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "firefox-esr"
+    },
+    {
+      "label": "Tailscale (Linux)",
+      "cpe": "tailscale:tailscale",
+      "version_rule": "raw",
+      "direct": true,
+      "match_source": "dpkg",
+      "match_package_id": "tailscale"
+    },
+    {
+      "label": "GnuTLS",
+      "cpe": "gnu:gnutls",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libgnutls30t64"
+    },
+    {
+      "label": "zlib",
+      "cpe": "zlib:zlib",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "zlib1g"
+    },
+    {
+      "label": "libxml2",
+      "cpe": "gnome:libxml2",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libxml2"
+    },
+    {
+      "label": "Expat",
+      "cpe": "libexpat_project:libexpat",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libexpat1"
+    },
+    {
+      "label": "SQLite",
+      "cpe": "sqlite:sqlite",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libsqlite3-0"
+    },
+    {
+      "label": "MIT Kerberos",
+      "cpe": "mit:kerberos_5",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "libkrb5-3"
+    },
+    {
+      "label": "D-Bus",
+      "cpe": "freedesktop:dbus",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "dbus"
+    },
+    {
+      "label": "polkit",
+      "cpe": "polkit_project:polkit",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "polkitd"
+    },
+    {
+      "label": "NetworkManager",
+      "cpe": "networkmanager:networkmanager",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "network-manager"
+    },
+    {
+      "label": "wpa_supplicant",
+      "cpe": "hostap:wpa_supplicant",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "wpasupplicant"
+    },
+    {
+      "label": "BlueZ",
+      "cpe": "bluez:bluez",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "bluez"
+    },
+    {
+      "label": "CUPS",
+      "cpe": "openprinting:cups",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "cups"
+    },
+    {
+      "label": "Avahi",
+      "cpe": "avahi:avahi",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "avahi-daemon"
+    },
+    {
+      "label": "rsync",
+      "cpe": "rsync:rsync",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "rsync"
+    },
+    {
+      "label": "GNU tar",
+      "cpe": "gnu:tar",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "tar"
+    },
+    {
+      "label": "XZ Utils",
+      "cpe": "tukaani:xz",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "xz-utils"
+    },
+    {
+      "label": "Info-ZIP UnZip",
+      "cpe": "info-zip:unzip",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "unzip"
+    },
+    {
+      "label": "Linux kernel",
+      "cpe": "linux:linux_kernel",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "linux-image-amd64"
+    },
+    {
+      "label": "GNU Wget",
+      "cpe": "gnu:wget",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "wget"
+    },
+    {
+      "label": "OpenJDK 21",
+      "cpe": "oracle:openjdk",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "openjdk-21-jre-headless"
+    },
+    {
+      "label": "GCC",
+      "cpe": "gnu:gcc",
+      "version_rule": "debian",
+      "direct": false,
+      "match_source": "dpkg",
+      "match_package_id": "gcc-14"
+    },
+    {
+      "label": "VS Code (Linux)",
+      "cpe": "microsoft:visual_studio_code",
+      "version_rule": "debian",
+      "direct": true,
+      "match_source": "dpkg",
+      "match_package_id": "code"
+    },
+    {
+      "label": "Docker Desktop (Linux)",
+      "cpe": "docker:docker_desktop",
+      "version_rule": "debian",
+      "direct": true,
+      "match_source": "dpkg",
+      "match_package_id": "docker-desktop"
+    },
+    {
+      "label": "qBittorrent (Flatpak)",
+      "cpe": "qbittorrent:qbittorrent",
+      "version_rule": "raw",
+      "direct": true,
+      "match_source": "flatpak",
+      "match_package_id": "org.qbittorrent.qbittorrent"
+    },
+    {
+      "label": "7-Zip",
+      "cpe": "7-zip:7-zip",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "7-Zip"
+    },
+    {
+      "label": "Docker Desktop (Windows)",
+      "cpe": "docker:docker_desktop",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Docker Desktop"
+    },
+    {
+      "label": "Microsoft Edge",
+      "cpe": "microsoft:edge_chromium",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Microsoft Edge"
+    },
+    {
+      "label": "Edge WebView2",
+      "cpe": "microsoft:edge_webview2",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "Microsoft Edge WebView2"
+    },
+    {
+      "label": "Firefox (Windows)",
+      "cpe": "mozilla:firefox",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "Mozilla Firefox"
+    },
+    {
+      "label": "Git (Windows)",
+      "cpe": "git:git",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Git"
+    },
+    {
+      "label": "Node.js (Windows)",
+      "cpe": "nodejs:node.js",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Node.js"
+    },
+    {
+      "label": "Notepad++",
+      "cpe": "notepad-plus-plus:notepad-plus-plus",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "Notepad++"
+    },
+    {
+      "label": "Npcap",
+      "cpe": "nmap:npcap",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Npcap"
+    },
+    {
+      "label": "Plex Media Server",
+      "cpe": "plex:plex_media_server",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "Plex Media Server"
+    },
+    {
+      "label": "Tailscale (Windows)",
+      "cpe": "tailscale:tailscale",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Tailscale"
+    },
+    {
+      "label": "VLC",
+      "cpe": "videolan:vlc_media_player",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "VLC media player"
+    },
+    {
+      "label": "Wireshark",
+      "cpe": "wireshark:wireshark",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Wireshark"
+    },
+    {
+      "label": "cloudflared",
+      "cpe": "cloudflare:cloudflared",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "cloudflared"
+    },
+    {
+      "label": "qBittorrent (Windows)",
+      "cpe": "qbittorrent:qbittorrent",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "qBittorrent"
+    },
+    {
+      "label": ".NET Runtime",
+      "cpe": "microsoft:.net",
+      "version_rule": "name",
+      "direct": true,
+      "match_name_prefix": "Microsoft .NET Runtime"
+    },
+    {
+      "label": "CMake",
+      "cpe": "kitware:cmake",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "CMake"
+    },
+    {
+      "label": "NVIDIA Graphics Driver",
+      "cpe": "nvidia:gpu_driver",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "NVIDIA Graphics Driver"
+    },
+    {
+      "label": "Visual Studio",
+      "cpe": "microsoft:visual_studio",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_prefix": "Visual Studio Community",
+      "min_cve_year": 2020
+    },
+    {
+      "label": "GitHub CLI",
+      "cpe": "github:cli",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "GitHub CLI"
+    },
+    {
+      "label": "Steam",
+      "cpe": "valvesoftware:steam",
+      "version_rule": "raw",
+      "direct": true,
+      "match_name_exact": "Steam"
+    }
+  ]
+}

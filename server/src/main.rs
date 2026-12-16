@@ -9,6 +9,7 @@
 //! No plaintext listener anywhere. No "disable TLS" option.
 mod ca;
 mod db;
+mod vuln;
 
 use anyhow::{Context, Result};
 use argon2::{password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString}, Argon2};
@@ -77,6 +78,20 @@ struct Args {
     /// because the audit log is a compliance artefact. 0 keeps everything.
     #[arg(long, env = "FLEETINV_AUDIT_RETENTION_DAYS", default_value_t = 365)]
     audit_retention_days: i64,
+    /// Turn on the CVE module (vuln.rs): NVD lookup for tracked
+    /// software, findings under /api/v1/vuln/*. Off by default; while
+    /// off the server is exactly the visibility-only v1.
+    #[arg(long, env = "FLEETINV_CVE_ENABLED", default_value_t = false,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    cve_enabled: bool,
+    /// NVD API key. Optional: without one the module still works, paced
+    /// to NVD's keyless rate limit. Never logged or returned by the API.
+    #[arg(long, env = "NVD_API_KEY")]
+    nvd_api_key: Option<String>,
+    /// Hours before a cached NVD answer is re-fetched. This is also how
+    /// new CVEs for unchanged packages get picked up.
+    #[arg(long, env = "FLEETINV_CVE_REFRESH_HOURS", default_value_t = 24)]
+    cve_refresh_hours: i64,
 }
 
 #[derive(Clone)]
@@ -85,6 +100,8 @@ struct AppState {
     ca: Arc<ca::Ca>,
     web_dir: PathBuf,
     trust_proxy: bool,
+    vuln: vuln::VulnConfig,
+    vuln_runtime: Arc<vuln::VulnRuntime>,
 }
 
 // ---- mTLS peer-cert acceptor -------------------------------------------
@@ -150,7 +167,7 @@ fn source_ip(headers: &HeaderMap, connect: Option<ConnectInfo<SocketAddr>>, trus
     }
     connect.map(|c| c.0.ip().to_string()).unwrap_or_else(|| "unknown".into())
 }
-fn err(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
@@ -246,7 +263,7 @@ macro_rules! db_conn {
     };
 }
 
-async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+pub(crate) async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     let token = headers.get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .and_then(|c| c.split(';').find_map(|p| {
@@ -395,6 +412,7 @@ async fn report(State(state): State<AppState>, headers: HeaderMap,
     }
     match state.db.store_report(&rep, Some(&fp)) {
         Ok(_) => {
+            state.vuln_runtime.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
             state.db.audit("agent", "report_ok", &format!("host={} software={} patches={}", rep.host.hostname, rep.software.len(), rep.patches.len()), Some(&ip));
             Json(serde_json::json!({ "status": "ok", "host": rep.host.hostname })).into_response()
         }
@@ -915,7 +933,17 @@ async fn main() -> Result<()> {
         ca::load_or_create_server_cert(&ca, &args.data_dir, &server_sans)?;
     start_retention_task(db.clone(), args.retention_days, args.audit_retention_days);
 
-    let state = AppState { db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone(), trust_proxy: args.trust_proxy };
+    let state = AppState {
+        db: db.clone(), ca: ca.clone(), web_dir: args.web_dir.clone(),
+        trust_proxy: args.trust_proxy,
+        vuln: vuln::VulnConfig {
+            enabled: args.cve_enabled,
+            api_key: args.nvd_api_key.clone().filter(|k| !k.trim().is_empty()),
+            refresh_hours: args.cve_refresh_hours,
+        },
+        vuln_runtime: Arc::new(vuln::VulnRuntime::default()),
+    };
+    vuln::start_sync_task(state.clone());
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
@@ -936,6 +964,14 @@ async fn main() -> Result<()> {
         .route("/api/v1/patches", get(list_patches))
         .route("/api/v1/audit", get(audit_view))
         .route("/api/v1/export.csv", get(export_csv))
+        .route("/api/v1/vuln/summary", get(vuln::summary))
+        .route("/api/v1/vuln/groups", get(vuln::groups))
+        .route("/api/v1/vuln/hosts/{hostname}", get(vuln::host_vulns))
+        .route("/api/v1/vuln/cve/{cve_id}", get(vuln::cve_hosts))
+        .route("/api/v1/vuln/coverage", get(vuln::coverage))
+        .route("/api/v1/vuln/mappings", get(vuln::list_mappings).post(vuln::upsert_mapping))
+        .route("/api/v1/vuln/mappings/{id}/enabled", post(vuln::set_mapping_enabled))
+        .route("/api/v1/vuln/sync", post(vuln::trigger_sync))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_ui))
         .with_state(state);

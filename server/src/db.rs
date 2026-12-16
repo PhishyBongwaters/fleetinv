@@ -174,6 +174,8 @@ pub fn open(path: &Path) -> Result<Db> {
 /// v0 is the original schema (no events tables). v1 adds the
 /// append-only change-event tables for §1 Option B. v2 adds the
 /// per-report `agent_version` / `collectors_json` columns for §2.
+/// v3 adds the retention indexes for §4. v4 adds the CVE module tables
+/// (`vuln_*`, see vuln.rs); they stay empty while the module is off.
 /// Every migration is idempotent: a fresh DB gets the current version
 /// directly, an existing DB is upgraded in place and its rows are kept.
 fn migrate(conn: &Connection) -> Result<()> {
@@ -233,6 +235,72 @@ fn migrate(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_reports_host_latest ON reports(host_id, id);
              CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
              PRAGMA user_version = 3;",
+        )?;
+    }
+    // v4: the CVE module (vuln.rs). The tables exist whether or not the
+    // module is enabled, so turning it on never needs a migration and
+    // turning it off leaves the findings history intact. A finding is
+    // one (host, mapping, CVE, upstream version) row with first/last
+    // seen and a resolved stamp; `pending_version_seen` remembers the
+    // distro revision that was offered as a pending patch, so a
+    // backported fix resolves the finding instead of flagging forever.
+    if version < 4 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vuln_mappings (
+               id INTEGER PRIMARY KEY,
+               label TEXT NOT NULL UNIQUE,
+               match_source TEXT,
+               match_package_id TEXT,
+               match_name_exact TEXT,
+               match_name_prefix TEXT,
+               cpe TEXT NOT NULL,
+               version_rule TEXT NOT NULL DEFAULT 'raw',
+               direct INTEGER NOT NULL DEFAULT 0,
+               min_cve_year INTEGER,
+               origin TEXT NOT NULL DEFAULT 'seed',
+               enabled INTEGER NOT NULL DEFAULT 1,
+               cpe_validated_at TEXT,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vuln_cache (
+               cpe_name TEXT PRIMARY KEY,
+               response_json TEXT NOT NULL,
+               fetched_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vuln_findings (
+               id INTEGER PRIMARY KEY,
+               host_id INTEGER NOT NULL REFERENCES hosts(id),
+               mapping_id INTEGER NOT NULL REFERENCES vuln_mappings(id),
+               label TEXT NOT NULL,
+               package_id TEXT NOT NULL,
+               source TEXT NOT NULL,
+               installed_version TEXT NOT NULL,
+               upstream_version TEXT NOT NULL,
+               cve_id TEXT NOT NULL,
+               state TEXT NOT NULL,
+               cvss REAL,
+               severity TEXT,
+               fixed_version TEXT,
+               criteria TEXT NOT NULL DEFAULT '',
+               published TEXT,
+               pending_patch INTEGER NOT NULL DEFAULT 0,
+               pending_version_seen TEXT,
+               first_seen TEXT NOT NULL,
+               last_seen TEXT NOT NULL,
+               resolved_at TEXT,
+               resolved_reason TEXT,
+               UNIQUE (host_id, mapping_id, cve_id, upstream_version)
+             );
+             CREATE INDEX IF NOT EXISTS idx_vuln_findings_host
+               ON vuln_findings(host_id, resolved_at);
+             CREATE INDEX IF NOT EXISTS idx_vuln_findings_cve
+               ON vuln_findings(cve_id, resolved_at);
+             CREATE TABLE IF NOT EXISTS vuln_sync_state (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+             );
+             PRAGMA user_version = 4;",
         )?;
     }
     Ok(())
@@ -888,7 +956,7 @@ mod tests {
         let db = open(&path).unwrap();
         let version: i64 = db.shared.lock().unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let kept: String = db.shared.lock().unwrap()
             .query_row("SELECT hostname FROM hosts WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, "legacy-host");
@@ -947,7 +1015,7 @@ mod tests {
         let db = open(&path).unwrap();
         let conn = db.shared.lock().unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let (agent_version, collectors_json, received_at) =
             latest_report_meta(&conn, 1).expect("the read failed")
                 .expect("the old report row must survive");
